@@ -32,7 +32,10 @@ from .models import (
     BrokerConfigPayload,
     BrokerStatusItem,
     CandlePoint,
+    DirectorySearchResponse,
+    DirectoryStatsResponse,
     ScreenerResponse,
+    SectorBatchScanResponse,
     SectorsResponse,
     StockDetailResponse,
     WatchlistUpdateRequest,
@@ -71,7 +74,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="Meridian Tri-Market Breakout Monitor API",
-    version="1.1.0",
+    version="1.2.0",
     lifespan=lifespan,
 )
 
@@ -119,9 +122,66 @@ async def get_screener(
     )
 
 
+@app.get("/api/directory/stats", response_model=DirectoryStatsResponse)
+async def get_directory_stats():
+    return scanner_service.get_directory_stats()
+
+
+@app.get("/api/directory/search", response_model=DirectorySearchResponse)
+async def search_directory(
+    q: str = Query(default=""),
+    market: Optional[str] = Query(default=None),
+    sector_id: Optional[str] = Query(default=None),
+    cap_tier: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    return scanner_service.search_directory(
+        q=q,
+        market=market,
+        sector_id=sector_id,
+        cap_tier=cap_tier,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.post("/api/universe/sync", response_model=DirectoryStatsResponse)
+async def sync_public_universe():
+    return await scanner_service.sync_public_directories()
+
+
 @app.get("/api/sectors", response_model=SectorsResponse)
 async def get_sectors(market: Optional[MarketCode] = Query(default=None)):
     return await scanner_service.get_sectors(market=market)
+
+
+@app.get("/api/sectors/{sector_id}/directory", response_model=DirectorySearchResponse)
+async def get_sector_directory(
+    sector_id: str,
+    q: str = Query(default=""),
+    cap_tier: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=300),
+    offset: int = Query(default=0, ge=0),
+):
+    return scanner_service.search_directory(
+        q=q,
+        sector_id=sector_id,
+        cap_tier=cap_tier,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.post("/api/sectors/{sector_id}/scan", response_model=SectorBatchScanResponse)
+async def scan_sector_stocks(
+    sector_id: str,
+    batch_size: int = Query(default=25, ge=1, le=60),
+):
+    try:
+        return await scanner_service.scan_sector_batch(sector_id=sector_id, batch_size=batch_size)
+    except TickerNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
 
 
 @app.post("/api/scan/refresh", response_model=ScreenerResponse)

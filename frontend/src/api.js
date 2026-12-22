@@ -25,7 +25,9 @@ async function request(path, options = {}) {
 export const api = {
   getScreener: (params = {}) => {
     const qs = new URLSearchParams();
-    if (params.market && params.market !== 'ALL') qs.set('market', params.market);
+    if (params.market && params.market !== 'ALL' && params.market !== 'NASDAQ') {
+      qs.set('market', params.market);
+    }
     if (params.cap_tier && !['ALL', 'LARGE_MID'].includes(params.cap_tier)) {
       qs.set('cap_tier', params.cap_tier);
     }
@@ -37,10 +39,37 @@ export const api = {
     return request(`/screener${query}`);
   },
 
+  getDirectoryStats: () => request('/directory/stats'),
+
+  searchDirectory: ({ q = '', market = null, sectorId = null, capTier = null, limit = 25, offset = 0 } = {}) => {
+    const qs = new URLSearchParams();
+    if (q) qs.set('q', q);
+    if (market && market !== 'ALL') qs.set('market', market);
+    if (sectorId) qs.set('sector_id', sectorId);
+    if (capTier && capTier !== 'ALL') qs.set('cap_tier', capTier);
+    qs.set('limit', String(limit));
+    if (offset > 0) qs.set('offset', String(offset));
+    return request(`/directory/search?${qs.toString()}`);
+  },
+
+  syncPublicUniverse: () => request('/universe/sync', { method: 'POST' }),
+
   getSectors: (market = null) => {
-    const query = market && market !== 'ALL' ? `?market=${encodeURIComponent(market)}` : '';
+    const query = market && market !== 'ALL' && market !== 'NASDAQ' ? `?market=${encodeURIComponent(market)}` : '';
     return request(`/sectors${query}`);
   },
+
+  getSectorDirectory: (sectorId, { q = '', capTier = null, limit = 60, offset = 0 } = {}) => {
+    const qs = new URLSearchParams();
+    if (q) qs.set('q', q);
+    if (capTier && capTier !== 'ALL') qs.set('cap_tier', capTier);
+    qs.set('limit', String(limit));
+    if (offset > 0) qs.set('offset', String(offset));
+    return request(`/sectors/${encodeURIComponent(sectorId)}/directory?${qs.toString()}`);
+  },
+
+  scanSectorBatch: (sectorId, batchSize = 25) =>
+    request(`/sectors/${encodeURIComponent(sectorId)}/scan?batch_size=${batchSize}`, { method: 'POST' }),
 
   refreshScan: (market = null, forceFundamentals = false) => {
     const qs = new URLSearchParams();
@@ -57,7 +86,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({
         symbol,
-        market: market && market !== 'ALL' ? market : null,
+        market: market && market !== 'ALL' && market !== 'NASDAQ' ? market : null,
         allow_small_cap: allowSmallCap,
       }),
     }),

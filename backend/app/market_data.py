@@ -1,9 +1,10 @@
-"""Live Yahoo Finance data provider (crumb-free v8 chart + fundamentals timeseries) with Large/Mid/Small cap classification and Sector Flow aggregation."""
+"""Live Yahoo Finance data provider with 11,001-stock public-domain directory, on-demand full-sector scanning, and Sector Flow aggregation."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -44,14 +45,23 @@ from .database import (
     save_sector_snapshot,
 )
 from .models import (
+    DirectorySearchResponse,
+    DirectoryStatsResponse,
+    DirectoryStockItem,
     MarketBenchmarkStatus,
     RelativeStrengthMetrics,
     ScreenerResponse,
+    SectorBatchScanResponse,
     SectorsResponse,
     StockAnalysis,
     StockDetailResponse,
 )
-from .sector_analytics import compute_sector_overviews
+from .sector_analytics import compute_sector_overviews, make_sector_id
+from .universe_importer import (
+    fetch_public_directories,
+    load_bundled_directory,
+    select_default_scan_universe,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -270,7 +280,6 @@ def _market_session_status(market: MarketCode) -> Tuple[bool, str, str]:
 
 
 def _session_elapsed_ratio(market: MarketCode, last_bar_date: pd.Timestamp) -> float:
-    """Return elapsed fraction of current trading session if latest candle is today's live session."""
     cfg = MARKETS[market]
     tz = ZoneInfo(cfg.timezone)
     now_local = datetime.now(tz)
@@ -288,13 +297,47 @@ def _session_elapsed_ratio(market: MarketCode, last_bar_date: pd.Timestamp) -> f
 
 
 class MarketScannerService:
-    """Orchestrates live scanning across Large/Mid/Optional Small Caps, RS rankings, Sector Flows, and SQLite caching."""
+    """Orchestrates 11,001-stock public directory, live multi-market scanning, Sector Flows, and on-demand full-sector scanning."""
 
     def __init__(self) -> None:
         self._last_refreshed: Optional[str] = None
-        self._benchmark_cache: Dict[MarketCode, Dict[str, Any]] = {}
+        self._benchmark_cache: Dict[str, Dict[str, Any]] = {}
         self._df_cache: Dict[str, pd.DataFrame] = {}
         self._refresh_lock = asyncio.Lock()
+        self._directory: List[Dict[str, Any]] = []
+        self._directory_by_symbol: Dict[str, Dict[str, Any]] = {}
+        self._directory_sector_counts: Dict[Tuple[MarketCode, str], int] = {}
+        self._sector_id_lookup: Dict[str, Tuple[MarketCode, str]] = {}
+        self._load_directory_into_memory()
+
+    def _load_directory_into_memory(self) -> None:
+        items = load_bundled_directory()
+        if not items:
+            # Fallback to curated seeds if bundled file absent
+            items = [
+                {
+                    "symbol": s.symbol,
+                    "market": s.market,
+                    "name": s.name,
+                    "exchange": s.exchange or MARKETS[s.market].exchange,
+                    "sector": s.sector,
+                    "sub_sector": s.sector,
+                    "default_cap_tier": s.default_cap_tier,
+                    "index_group": "Curated",
+                    "priority": 0,
+                }
+                for s in DEFAULT_UNIVERSE
+            ]
+        self._directory = items
+        self._directory_by_symbol = {x["symbol"]: x for x in items}
+        counts: Dict[Tuple[MarketCode, str], int] = {}
+        id_map: Dict[str, Tuple[MarketCode, str]] = {}
+        for x in items:
+            key = (x["market"], x["sector"])
+            counts[key] = counts.get(key, 0) + 1
+            id_map[make_sector_id(x["market"], x["sector"])] = key
+        self._directory_sector_counts = counts
+        self._sector_id_lookup = id_map
 
     def _get_broker_links(self, symbol: str, market: MarketCode):
         cfg = get_broker_config()
@@ -302,38 +345,31 @@ class MarketScannerService:
             return ZerodhaKiteConnector(cfg).build_links(symbol, market)
         return MoomooConnector(cfg).build_links(symbol, market)
 
-    def _get_full_universe(self, market_filter: Optional[MarketCode] = None) -> List[Dict[str, Any]]:
+    def _get_scan_universe(self, market_filter: Optional[MarketCode] = None) -> List[Dict[str, Any]]:
+        """Default live scan covers all curated leaders + top stocks from EVERY official sector + custom tickers."""
+        selected = select_default_scan_universe(self._directory, per_sector_limit=5)
         seen = set()
         items: List[Dict[str, Any]] = []
-        for s in DEFAULT_UNIVERSE:
-            if market_filter and s.market != market_filter:
+        for s in selected:
+            if market_filter and s["market"] != market_filter:
                 continue
-            seen.add(s.symbol)
-            items.append(
-                {
-                    "symbol": s.symbol,
-                    "market": s.market,
-                    "name": s.name,
-                    "sector": s.sector,
-                    "default_cap_tier": s.default_cap_tier,
-                    "exchange": s.exchange or MARKETS[s.market].exchange,
-                    "is_custom": False,
-                }
-            )
+            seen.add(s["symbol"])
+            items.append({**s, "is_custom": False})
         for c in list_custom_tickers():
             if market_filter and c["market"] != market_filter:
                 continue
             if c["symbol"] in seen:
                 continue
             seen.add(c["symbol"])
+            dir_match = self._directory_by_symbol.get(c["symbol"], {})
             items.append(
                 {
                     "symbol": c["symbol"],
                     "market": c["market"],
                     "name": c["name"],
-                    "sector": c["sector"],
-                    "default_cap_tier": "MID",
-                    "exchange": MARKETS[c["market"]].exchange,
+                    "sector": dir_match.get("sector") or c["sector"],
+                    "default_cap_tier": dir_match.get("default_cap_tier") or "MID",
+                    "exchange": dir_match.get("exchange") or MARKETS[c["market"]].exchange,
                     "is_custom": True,
                 }
             )
@@ -368,183 +404,333 @@ class MarketScannerService:
             self._benchmark_cache[key] = data
         return self._benchmark_cache
 
+    async def _scan_entries(
+        self,
+        entries: List[Dict[str, Any]],
+        force_fundamentals: bool = False,
+    ) -> List[StockAnalysis]:
+        """Fetch OHLCV + fundamentals for a list of stock entries, score them, and persist to SQLite."""
+        watchlist_map = get_watchlist_map()
+        sem = asyncio.Semaphore(14)
+
+        async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True) as client:
+            if not self._benchmark_cache:
+                await self._fetch_benchmarks(client)
+            benchmarks = self._benchmark_cache
+
+            async def _process_one(entry: Dict[str, Any]):
+                async with sem:
+                    sym = entry["symbol"]
+                    chart_res = await _fetch_chart(client, sym)
+                    if not chart_res:
+                        return None
+                    df, meta = chart_res
+                    last_price = float(df["Close"].iloc[-1])
+                    info = await _fetch_fundamentals_info(
+                        client, sym, last_price, force_refresh=force_fundamentals
+                    )
+                    return entry, df, meta, info
+
+            raw_results = await asyncio.gather(*[_process_one(u) for u in entries])
+
+        staged: List[Dict[str, Any]] = []
+        for item in raw_results:
+            if not item:
+                continue
+            entry, df, meta, info = item
+            sym = entry["symbol"]
+            mkt: MarketCode = entry["market"]
+            self._df_cache[sym] = df
+            try:
+                tech, candles, chg_1d, chg_5d = compute_technicals_and_candles(
+                    df, _session_elapsed_ratio(mkt, df.index[-1])
+                )
+            except Exception as exc:
+                logger.debug("Analytics skipped for %s: %s", sym, exc)
+                continue
+
+            price = round(float(df["Close"].iloc[-1]), 2)
+            fund = build_fundamentals(mkt, info)
+            detected_tier = classify_market_cap(mkt, fund.market_cap)
+            cap_tier = detected_tier or entry.get("default_cap_tier") or "MID"
+
+            exch = entry.get("exchange") or MARKETS[mkt].exchange
+            if mkt == "US" and exch == MARKETS["US"].exchange:
+                meta_ex = str(meta.get("exchangeName") or "").upper()
+                if "NAS" in meta_ex or "NMS" in meta_ex or "NGM" in meta_ex:
+                    exch = "NASDAQ"
+                elif "NYQ" in meta_ex or "NYSE" in meta_ex:
+                    exch = "NYSE"
+
+            use_nasdaq_bm = mkt == "US" and exch == "NASDAQ" and "NASDAQ" in benchmarks
+            bm_key = "NASDAQ" if use_nasdaq_bm else mkt
+            bm = benchmarks.get(bm_key, {"ret_1m": 0.0, "ret_3m": 0.0})
+
+            ret_1m, ret_3m = compute_period_returns(df)
+            alpha_1m = round(ret_1m - bm["ret_1m"], 2)
+            alpha_3m = round(ret_3m - bm["ret_3m"], 2)
+            rs_raw = 0.6 * alpha_1m + 0.4 * alpha_3m
+
+            staged.append(
+                {
+                    "entry": entry,
+                    "exchange": exch,
+                    "use_nasdaq_bm": use_nasdaq_bm,
+                    "price": price,
+                    "chg_1d": chg_1d,
+                    "chg_5d": chg_5d,
+                    "tech": tech,
+                    "candles": candles,
+                    "fund": fund,
+                    "cap_tier": cap_tier,
+                    "ret_1m": ret_1m,
+                    "ret_3m": ret_3m,
+                    "bm_ret_1m": bm["ret_1m"],
+                    "bm_ret_3m": bm["ret_3m"],
+                    "alpha_1m": alpha_1m,
+                    "alpha_3m": alpha_3m,
+                    "rs_raw": rs_raw,
+                    "display_name": entry.get("name") or meta.get("shortName") or meta.get("longName") or sym,
+                }
+            )
+
+        by_market: Dict[MarketCode, List[Dict[str, Any]]] = {"US": [], "JP": [], "IN": []}
+        for row in staged:
+            by_market[row["entry"]["market"]].append(row)
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        final_analyses: List[StockAnalysis] = []
+
+        for mkt, group in by_market.items():
+            if not group:
+                continue
+            rs_values = [g["rs_raw"] for g in group]
+            cfg = MARKETS[mkt]
+            for g in group:
+                if len(rs_values) > 1:
+                    rank = sum(1 for v in rs_values if v <= g["rs_raw"])
+                    rs_rating = int(np.clip(round((rank / len(rs_values)) * 98), 1, 99))
+                else:
+                    rs_rating = int(np.clip(round(50 + g["rs_raw"] * 2.2), 1, 99))
+
+                bm_sym = NASDAQ_BENCHMARK_SYMBOL if g["use_nasdaq_bm"] else cfg.benchmark_symbol
+                bm_name = NASDAQ_BENCHMARK_NAME if g["use_nasdaq_bm"] else cfg.benchmark_name
+
+                rs_metrics = RelativeStrengthMetrics(
+                    benchmark_symbol=bm_sym,
+                    benchmark_name=bm_name,
+                    stock_return_1m=g["ret_1m"],
+                    stock_return_3m=g["ret_3m"],
+                    benchmark_return_1m=g["bm_ret_1m"],
+                    benchmark_return_3m=g["bm_ret_3m"],
+                    alpha_1m=g["alpha_1m"],
+                    alpha_3m=g["alpha_3m"],
+                    rs_rating=rs_rating,
+                )
+
+                stage, stage_label = classify_stage(g["price"], g["tech"])
+                trade_plan = build_trade_plan(mkt, g["price"], g["tech"], stage)
+                score = score_stock(g["price"], g["tech"], g["fund"], rs_metrics, stage)
+                if g["cap_tier"] == "SMALL" and "Small Cap — higher volatility" not in score.warnings:
+                    score.warnings.append("Small Cap — higher volatility")
+                sym = g["entry"]["symbol"]
+
+                analysis = StockAnalysis(
+                    symbol=sym,
+                    name=g["display_name"],
+                    market=mkt,
+                    exchange=g["exchange"],
+                    currency=cfg.currency,
+                    currency_symbol=cfg.currency_symbol,
+                    sector=g["entry"]["sector"],
+                    cap_tier=g["cap_tier"],
+                    price=g["price"],
+                    change_1d_pct=g["chg_1d"],
+                    change_5d_pct=g["chg_5d"],
+                    stage=stage,
+                    stage_label=stage_label,
+                    technicals=g["tech"],
+                    fundamentals=g["fund"],
+                    relative_strength=rs_metrics,
+                    trade_plan=trade_plan,
+                    score=score,
+                    broker=self._get_broker_links(sym, mkt),
+                    in_watchlist=sym in watchlist_map,
+                    is_custom=bool(g["entry"].get("is_custom", False)),
+                    updated_at=now_iso,
+                )
+                final_analyses.append(analysis)
+                save_scan_entry(
+                    sym,
+                    mkt,
+                    analysis.model_dump(),
+                    [c.model_dump() for c in g["candles"]],
+                )
+
+        self._last_refreshed = now_iso
+        return final_analyses
+
+    def _rebuild_sector_snapshot(self) -> Optional[SectorsResponse]:
+        all_cached = self.get_cached_screener().stocks
+        rollups, sectors = compute_sector_overviews(
+            all_cached,
+            self._df_cache,
+            directory_counts=self._directory_sector_counts,
+        )
+        if not sectors:
+            return None
+        resp = SectorsResponse(
+            markets=rollups,
+            sectors=sectors,
+            last_refreshed=self._last_refreshed or datetime.now(timezone.utc).isoformat(),
+        )
+        save_sector_snapshot(resp.model_dump())
+        return resp
+
     async def refresh_universe(
         self,
         market_filter: Optional[MarketCode] = None,
         force_fundamentals: bool = False,
     ) -> ScreenerResponse:
         async with self._refresh_lock:
-            universe = self._get_full_universe(market_filter)
-            watchlist_map = get_watchlist_map()
-            sem = asyncio.Semaphore(12)
-
             async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True) as client:
-                benchmarks = await self._fetch_benchmarks(client)
-
-                async def _process_one(entry: Dict[str, Any]):
-                    async with sem:
-                        sym = entry["symbol"]
-                        chart_res = await _fetch_chart(client, sym)
-                        if not chart_res:
-                            return None
-                        df, meta = chart_res
-                        last_price = float(df["Close"].iloc[-1])
-                        info = await _fetch_fundamentals_info(
-                            client, sym, last_price, force_refresh=force_fundamentals
-                        )
-                        return entry, df, meta, info
-
-                raw_results = await asyncio.gather(*[_process_one(u) for u in universe])
-
-            staged: List[Dict[str, Any]] = []
-            for item in raw_results:
-                if not item:
-                    continue
-                entry, df, meta, info = item
-                sym = entry["symbol"]
-                mkt: MarketCode = entry["market"]
-                self._df_cache[sym] = df
-                try:
-                    tech, candles, chg_1d, chg_5d = compute_technicals_and_candles(
-                        df, _session_elapsed_ratio(mkt, df.index[-1])
-                    )
-                except Exception as exc:
-                    logger.warning("Analytics skipped for %s: %s", sym, exc)
-                    continue
-
-                price = round(float(df["Close"].iloc[-1]), 2)
-                fund = build_fundamentals(mkt, info)
-                detected_tier = classify_market_cap(mkt, fund.market_cap)
-                cap_tier = detected_tier or entry["default_cap_tier"]
-
-                # Resolve NASDAQ vs NYSE exchange accurately for US stocks
-                exch = entry.get("exchange") or MARKETS[mkt].exchange
-                if mkt == "US" and exch == MARKETS["US"].exchange:
-                    meta_ex = str(meta.get("exchangeName") or "").upper()
-                    if "NAS" in meta_ex or "NMS" in meta_ex or "NGM" in meta_ex:
-                        exch = "NASDAQ"
-                    elif "NYQ" in meta_ex or "NYSE" in meta_ex:
-                        exch = "NYSE"
-
-                use_nasdaq_bm = mkt == "US" and exch == "NASDAQ" and "NASDAQ" in benchmarks
-                bm_key = "NASDAQ" if use_nasdaq_bm else mkt
-                bm = benchmarks.get(bm_key, {"ret_1m": 0.0, "ret_3m": 0.0})
-
-                ret_1m, ret_3m = compute_period_returns(df)
-                alpha_1m = round(ret_1m - bm["ret_1m"], 2)
-                alpha_3m = round(ret_3m - bm["ret_3m"], 2)
-                rs_raw = 0.6 * alpha_1m + 0.4 * alpha_3m
-
-                staged.append(
-                    {
-                        "entry": entry,
-                        "exchange": exch,
-                        "use_nasdaq_bm": use_nasdaq_bm,
-                        "price": price,
-                        "chg_1d": chg_1d,
-                        "chg_5d": chg_5d,
-                        "tech": tech,
-                        "candles": candles,
-                        "fund": fund,
-                        "cap_tier": cap_tier,
-                        "ret_1m": ret_1m,
-                        "ret_3m": ret_3m,
-                        "bm_ret_1m": bm["ret_1m"],
-                        "bm_ret_3m": bm["ret_3m"],
-                        "alpha_1m": alpha_1m,
-                        "alpha_3m": alpha_3m,
-                        "rs_raw": rs_raw,
-                        "display_name": entry["name"] or meta.get("shortName") or meta.get("longName") or sym,
-                    }
-                )
-
-            by_market: Dict[MarketCode, List[Dict[str, Any]]] = {"US": [], "JP": [], "IN": []}
-            for row in staged:
-                by_market[row["entry"]["market"]].append(row)
-
-            now_iso = datetime.now(timezone.utc).isoformat()
-            final_analyses: List[StockAnalysis] = []
-
-            for mkt, group in by_market.items():
-                if not group:
-                    continue
-                rs_values = [g["rs_raw"] for g in group]
-                cfg = MARKETS[mkt]
-                for g in group:
-                    if len(rs_values) > 1:
-                        rank = sum(1 for v in rs_values if v <= g["rs_raw"])
-                        rs_rating = int(np.clip(round((rank / len(rs_values)) * 98), 1, 99))
-                    else:
-                        rs_rating = 60 if g["rs_raw"] >= 0 else 40
-
-                    bm_sym = NASDAQ_BENCHMARK_SYMBOL if g["use_nasdaq_bm"] else cfg.benchmark_symbol
-                    bm_name = NASDAQ_BENCHMARK_NAME if g["use_nasdaq_bm"] else cfg.benchmark_name
-
-                    rs_metrics = RelativeStrengthMetrics(
-                        benchmark_symbol=bm_sym,
-                        benchmark_name=bm_name,
-                        stock_return_1m=g["ret_1m"],
-                        stock_return_3m=g["ret_3m"],
-                        benchmark_return_1m=g["bm_ret_1m"],
-                        benchmark_return_3m=g["bm_ret_3m"],
-                        alpha_1m=g["alpha_1m"],
-                        alpha_3m=g["alpha_3m"],
-                        rs_rating=rs_rating,
-                    )
-
-                    stage, stage_label = classify_stage(g["price"], g["tech"])
-                    trade_plan = build_trade_plan(mkt, g["price"], g["tech"], stage)
-                    score = score_stock(g["price"], g["tech"], g["fund"], rs_metrics, stage)
-                    if g["cap_tier"] == "SMALL" and "Small Cap — higher volatility" not in score.warnings:
-                        score.warnings.append("Small Cap — higher volatility")
-                    sym = g["entry"]["symbol"]
-
-                    analysis = StockAnalysis(
-                        symbol=sym,
-                        name=g["display_name"],
-                        market=mkt,
-                        exchange=g["exchange"],
-                        currency=cfg.currency,
-                        currency_symbol=cfg.currency_symbol,
-                        sector=g["entry"]["sector"],
-                        cap_tier=g["cap_tier"],
-                        price=g["price"],
-                        change_1d_pct=g["chg_1d"],
-                        change_5d_pct=g["chg_5d"],
-                        stage=stage,
-                        stage_label=stage_label,
-                        technicals=g["tech"],
-                        fundamentals=g["fund"],
-                        relative_strength=rs_metrics,
-                        trade_plan=trade_plan,
-                        score=score,
-                        broker=self._get_broker_links(sym, mkt),
-                        in_watchlist=sym in watchlist_map,
-                        is_custom=g["entry"]["is_custom"],
-                        updated_at=now_iso,
-                    )
-                    final_analyses.append(analysis)
-                    save_scan_entry(
-                        sym,
-                        mkt,
-                        analysis.model_dump(),
-                        [c.model_dump() for c in g["candles"]],
-                    )
-
-            self._last_refreshed = now_iso
-
-            # Recompute and persist daily historical sector inflows/outflows
-            all_cached = self.get_cached_screener().stocks
-            rollups, sectors = compute_sector_overviews(all_cached, self._df_cache)
-            if sectors:
-                sector_resp = SectorsResponse(
-                    markets=rollups,
-                    sectors=sectors,
-                    last_refreshed=now_iso,
-                )
-                save_sector_snapshot(sector_resp.model_dump())
-
+                await self._fetch_benchmarks(client)
+            entries = self._get_scan_universe(market_filter)
+            await self._scan_entries(entries, force_fundamentals=force_fundamentals)
+            self._rebuild_sector_snapshot()
             return self.get_cached_screener()
+
+    async def scan_sector_batch(
+        self,
+        sector_id: str,
+        batch_size: int = 25,
+    ) -> SectorBatchScanResponse:
+        """Scan the next `batch_size` unscanned public-domain stocks in a clicked sector and refresh its flow chart."""
+        target = self._sector_id_lookup.get(sector_id)
+        if not target:
+            raise TickerNotFoundError(f"Unknown sector_id '{sector_id}'.")
+        mkt, sector_name = target
+
+        already_scanned = {s.symbol for s in self.get_cached_screener().stocks}
+        sector_all = [
+            x for x in self._directory if x["market"] == mkt and x["sector"] == sector_name
+        ]
+        unscanned = [x for x in sector_all if x["symbol"] not in already_scanned]
+        batch = unscanned[: max(1, min(batch_size, 60))]
+
+        newly_scanned = 0
+        if batch:
+            async with self._refresh_lock:
+                if not self._benchmark_cache:
+                    async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True) as client:
+                        await self._fetch_benchmarks(client)
+                results = await self._scan_entries(batch, force_fundamentals=False)
+                newly_scanned = len(results)
+                self._rebuild_sector_snapshot()
+
+        sec_resp = await self.get_sectors(market=mkt)
+        updated_sector = next((s for s in sec_resp.sectors if s.sector_id == sector_id), None)
+        return SectorBatchScanResponse(
+            sector_id=sector_id,
+            newly_scanned=newly_scanned,
+            total_scanned_in_sector=updated_sector.stock_count if updated_sector else 0,
+            total_directory_in_sector=len(sector_all),
+            sector=updated_sector,
+        )
+
+    async def sync_public_directories(self) -> DirectoryStatsResponse:
+        """Re-fetch official public-domain directories from JPX, S&P 500, NASDAQ Trader, and NSE India."""
+        await fetch_public_directories()
+        self._load_directory_into_memory()
+        return self.get_directory_stats()
+
+    def get_directory_stats(self) -> DirectoryStatsResponse:
+        by_mkt = dict(Counter(x["market"] for x in self._directory))
+        scanned_cnt = len(load_all_scan_entries())
+        return DirectoryStatsResponse(
+            total=len(self._directory),
+            by_market=by_mkt,
+            scanned_count=scanned_cnt,
+            sources=[
+                "JPX Official TSE Directory (Prime/Standard/Growth)",
+                "US S&P 500 + NASDAQ Trader (NASDAQ & NYSE)",
+                "NSE India Nifty 500 + Full Mainboard Directory",
+            ],
+        )
+
+    def search_directory(
+        self,
+        q: str = "",
+        market: Optional[str] = None,
+        sector_id: Optional[str] = None,
+        cap_tier: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> DirectorySearchResponse:
+        """Instant search across all 11,001 public-domain stocks merged with live scanned scores."""
+        scanned_map = {s.symbol: s for s in self.get_cached_screener().stocks}
+        target_sec = self._sector_id_lookup.get(sector_id) if sector_id else None
+        needle = q.strip().lower()
+
+        matched: List[DirectoryStockItem] = []
+        for x in self._directory:
+            if target_sec:
+                if x["market"] != target_sec[0] or x["sector"] != target_sec[1]:
+                    continue
+            elif market and market != "ALL":
+                if market == "NASDAQ":
+                    if x["market"] != "US" or x["exchange"] != "NASDAQ":
+                        continue
+                elif x["market"] != market:
+                    continue
+
+            live = scanned_map.get(x["symbol"])
+            effective_cap = live.cap_tier if live else x["default_cap_tier"]
+            if cap_tier and cap_tier not in ("ALL", "LARGE_MID"):
+                if effective_cap != cap_tier:
+                    continue
+            elif cap_tier == "LARGE_MID" and effective_cap == "SMALL":
+                continue
+
+            if needle:
+                hay = f"{x['symbol']} {x['name']} {x['sector']} {x.get('sub_sector', '')}".lower()
+                if needle not in hay:
+                    continue
+
+            matched.append(
+                DirectoryStockItem(
+                    symbol=x["symbol"],
+                    name=live.name if live else x["name"],
+                    market=x["market"],
+                    exchange=live.exchange if live else x["exchange"],
+                    sector=live.sector if live else x["sector"],
+                    sub_sector=x.get("sub_sector", ""),
+                    default_cap_tier=x["default_cap_tier"],
+                    index_group=x.get("index_group", ""),
+                    is_scanned=live is not None,
+                    price=live.price if live else None,
+                    change_1d_pct=live.change_1d_pct if live else None,
+                    stage_label=live.stage_label if live else None,
+                    score=live.score.total if live else None,
+                    cap_tier=effective_cap,
+                )
+            )
+
+        # Sort: exact symbol match first (if searching), then live scanned by score desc, then priority
+        def _sort_key(item: DirectoryStockItem):
+            exact = 0 if (needle and item.symbol.lower().startswith(needle)) else 1
+            scanned_rank = 0 if item.is_scanned else 1
+            score_rank = -(item.score or 0)
+            prio = self._directory_by_symbol.get(item.symbol, {}).get("priority", 5)
+            return (exact, scanned_rank, score_rank, prio, item.symbol)
+
+        matched.sort(key=_sort_key)
+        page = matched[offset : offset + limit]
+        return DirectorySearchResponse(
+            total_matching=len(matched),
+            total_directory=len(self._directory),
+            items=page,
+        )
 
     async def add_and_validate_custom_ticker(
         self,
@@ -552,9 +738,10 @@ class MarketScannerService:
         market_hint: Optional[MarketCode] = None,
         allow_small_cap: bool = True,
     ) -> StockDetailResponse:
-        """Fetch a user-requested ticker, classify its cap tier, and store it."""
+        """Fetch any ticker (from public directory or custom), classify its cap tier, and store it."""
         sym, mkt = normalize_symbol(raw_symbol, market_hint)
         cfg = MARKETS[mkt]
+        dir_match = self._directory_by_symbol.get(sym, {})
 
         async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True) as client:
             if mkt not in self._benchmark_cache:
@@ -570,19 +757,19 @@ class MarketScannerService:
             info = await _fetch_fundamentals_info(client, sym, price, force_refresh=True)
 
         fund = build_fundamentals(mkt, info)
-        cap_tier = classify_market_cap(mkt, fund.market_cap) or "SMALL"
+        cap_tier = classify_market_cap(mkt, fund.market_cap) or dir_match.get("default_cap_tier") or "SMALL"
         if cap_tier == "SMALL" and not allow_small_cap:
             raise SmallCapExcludedError(
                 f"{sym} ({fund.market_cap_formatted}) is a Small Cap ({cfg.small_cap_label}). "
                 f"Turn on 'Small Caps: ON' in the cap selector to add Small Cap stocks."
             )
 
-        name = meta.get("shortName") or meta.get("longName") or sym
-        sector = "Custom Watch"
+        name = dir_match.get("name") or meta.get("shortName") or meta.get("longName") or sym
+        sector = dir_match.get("sector") or "Custom Watch"
         add_custom_ticker(sym, mkt, name, sector)
 
-        exch = cfg.exchange
-        if mkt == "US":
+        exch = dir_match.get("exchange") or cfg.exchange
+        if mkt == "US" and exch == cfg.exchange:
             meta_ex = str(meta.get("exchangeName") or "").upper()
             if "NAS" in meta_ex or "NMS" in meta_ex or "NGM" in meta_ex:
                 exch = "NASDAQ"
@@ -644,6 +831,8 @@ class MarketScannerService:
             updated_at=now_iso,
         )
         save_scan_entry(sym, mkt, analysis.model_dump(), [c.model_dump() for c in candles])
+        self._rebuild_sector_snapshot()
+
         wl_entry = watchlist_map.get(sym, {})
         return StockDetailResponse(
             **analysis.model_dump(),
@@ -697,7 +886,6 @@ class MarketScannerService:
                     breakout_count=len(m_breakouts),
                 )
             )
-            # Insert live NASDAQ Composite (^IXIC) card right next to S&P 500
             if m_code == "US":
                 nq_bm = self._benchmark_cache.get("NASDAQ", {})
                 nq_stocks = [s for s in m_stocks if s.exchange == "NASDAQ"]
@@ -736,7 +924,7 @@ class MarketScannerService:
             stocks=stocks,
             benchmarks=benchmarks,
             last_refreshed=last_ref,
-            data_source="Yahoo Finance (Live OHLCV + Quarterly Financials)",
+            data_source="Yahoo Finance + Official Exchange Directories (JPX, NASDAQ Trader, S&P 500, NSE)",
             excluded_small_caps=[],
         )
 

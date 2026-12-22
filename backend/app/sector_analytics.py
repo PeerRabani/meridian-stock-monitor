@@ -190,12 +190,20 @@ def _detect_flow_pattern_and_summary(
     )
 
 
+def make_sector_id(market: MarketCode, sector_name: str) -> str:
+    return (
+        f"{market}_{sector_name.lower().replace(' ', '_').replace('&', 'and').replace(',', '').replace('.', '')}"
+    )
+
+
 def compute_sector_overviews(
     analyses: List[StockAnalysis],
     df_map: Dict[str, pd.DataFrame],
+    directory_counts: Dict[Tuple[MarketCode, str], int] | None = None,
 ) -> Tuple[List[MarketFlowRollup], List[SectorOverviewItem]]:
     """Aggregate daily investment inflows/outflows across every market and sector."""
     now_iso = datetime.now(timezone.utc).isoformat()
+    dir_counts = directory_counts or {}
     grouped: Dict[Tuple[MarketCode, str], List[StockAnalysis]] = {}
     for s in analyses:
         grouped.setdefault((s.market, s.sector), []).append(s)
@@ -212,7 +220,6 @@ def compute_sector_overviews(
         if not daily_frames:
             continue
 
-        # Aggregate daily inflows/outflows/turnovers across common trading dates
         all_dates = sorted(set().union(*(f.index for f in daily_frames)))[-60:]
         inflow_s = pd.Series(0.0, index=all_dates)
         outflow_s = pd.Series(0.0, index=all_dates)
@@ -252,7 +259,6 @@ def compute_sector_overviews(
         if not history:
             continue
 
-        # Metrics over 1D, 5D, 20D
         today = history[-1]
         net_5d = sum(h.net_flow for h in history[-5:])
         turn_5d = sum(h.turnover for h in history[-5:])
@@ -260,7 +266,6 @@ def compute_sector_overviews(
         turn_20d = sum(h.turnover for h in history[-20:])
         cmf_20 = round(net_20d / max(turn_20d, 1.0), 3)
 
-        # Inflow/outflow streak
         streak = 0
         if history[-1].net_flow > 0:
             for h in reversed(history):
@@ -275,7 +280,6 @@ def compute_sector_overviews(
                 else:
                     break
 
-        # Compounded equal-weight sector returns over 5D and 20D
         ret_1d = round(float(avg_ret_s.iloc[-1]), 2)
         ret_5d = round(float(((1.0 + avg_ret_s.iloc[-5:] / 100.0).prod() - 1.0) * 100.0), 2)
         ret_20d = round(float(((1.0 + avg_ret_s.iloc[-20:] / 100.0).prod() - 1.0) * 100.0), 2)
@@ -317,7 +321,8 @@ def compute_sector_overviews(
             constituents=constituents,
         )
 
-        sector_slug = f"{mkt}_{sector_name.lower().replace(' ', '_').replace('&', 'and').replace(',', '')}"
+        sector_slug = make_sector_id(mkt, sector_name)
+        total_dir = max(len(members), dir_counts.get((mkt, sector_name), len(members)))
         sector_items.append(
             SectorOverviewItem(
                 sector_id=sector_slug,
@@ -327,6 +332,7 @@ def compute_sector_overviews(
                 currency=cfg.currency,
                 currency_symbol=cfg.currency_symbol,
                 stock_count=len(members),
+                total_directory_count=total_dir,
                 large_count=sum(1 for m in members if m.cap_tier == "LARGE"),
                 mid_count=sum(1 for m in members if m.cap_tier == "MID"),
                 small_count=sum(1 for m in members if m.cap_tier == "SMALL"),

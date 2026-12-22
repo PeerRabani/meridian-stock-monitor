@@ -19,6 +19,7 @@ export default function App() {
   const [stocks, setStocks] = useState([]);
   const [benchmarks, setBenchmarks] = useState([]);
   const [sectorData, setSectorData] = useState(null);
+  const [directoryStats, setDirectoryStats] = useState(null);
   const [lastRefreshed, setLastRefreshed] = useState(null);
   const [brokerConfig, setBrokerConfig] = useState(null);
 
@@ -53,8 +54,12 @@ export default function App() {
   const loadSectors = useCallback(async () => {
     setSectorsLoading(true);
     try {
-      const data = await api.getSectors();
+      const [data, stats] = await Promise.all([
+        api.getSectors(),
+        api.getDirectoryStats().catch(() => null),
+      ]);
       setSectorData(data);
+      if (stats) setDirectoryStats(stats);
     } catch {
       // ignore; retried on tab open
     } finally {
@@ -65,16 +70,18 @@ export default function App() {
   const loadScreener = useCallback(async () => {
     setLoading(true);
     try {
-      const [screenerData, cfg, sectors] = await Promise.all([
+      const [screenerData, cfg, sectors, stats] = await Promise.all([
         api.getScreener({ include_small_caps: true }),
         api.getBrokerConfig(),
         api.getSectors().catch(() => null),
+        api.getDirectoryStats().catch(() => null),
       ]);
       setStocks(screenerData.stocks || []);
       setBenchmarks(screenerData.benchmarks || []);
       setLastRefreshed(screenerData.last_refreshed || null);
       setBrokerConfig(cfg);
       if (sectors) setSectorData(sectors);
+      if (stats) setDirectoryStats(stats);
 
       const defaultVisible = (screenerData.stocks || []).filter((s) => s.cap_tier !== 'SMALL');
       const firstPick = defaultVisible[0] || screenerData.stocks?.[0];
@@ -127,14 +134,20 @@ export default function App() {
     }
   };
 
-  const handleAddTicker = async (symbol, marketHint, allowSmallCap) => {
+  const handleAddTicker = async (symbol, marketHint, allowSmallCap = true) => {
     setAddingTicker(true);
     setFeedback(null);
     try {
       const added = await api.addTicker(symbol, marketHint, allowSmallCap);
-      const refreshed = await api.getScreener({ include_small_caps: true });
+      const [refreshed, sectors, stats] = await Promise.all([
+        api.getScreener({ include_small_caps: true }),
+        api.getSectors().catch(() => null),
+        api.getDirectoryStats().catch(() => null),
+      ]);
       setStocks(refreshed.stocks || []);
       setBenchmarks(refreshed.benchmarks || []);
+      if (sectors) setSectorData(sectors);
+      if (stats) setDirectoryStats(stats);
       if (added.cap_tier === 'SMALL' && capTier === 'LARGE_MID') {
         setCapTier('ALL');
       }
@@ -142,7 +155,7 @@ export default function App() {
       setSelectedDetail(added);
       setFeedback({
         type: 'success',
-        message: `Added ${added.symbol} (${added.cap_tier} Cap · ${added.fundamentals.market_cap_formatted}) — Score ${added.score.total}/100.`,
+        message: `Scanned ${added.symbol} (${added.cap_tier} Cap · ${added.sector} · ${added.fundamentals.market_cap_formatted}) — Score ${added.score.total}/100.`,
       });
       return true;
     } catch (err) {
@@ -152,6 +165,42 @@ export default function App() {
       setAddingTicker(false);
     }
   };
+
+  const handleSectorBatchScanned = useCallback(async () => {
+    const [refreshed, sectors, stats] = await Promise.all([
+      api.getScreener({ include_small_caps: true }),
+      api.getSectors(),
+      api.getDirectoryStats(),
+    ]);
+    setStocks(refreshed.stocks || []);
+    setBenchmarks(refreshed.benchmarks || []);
+    setSectorData(sectors);
+    setDirectoryStats(stats);
+  }, []);
+
+  const handleScanSingleFromSector = useCallback(
+    async (symbol, mkt, stockCapTier) => {
+      const ok = await handleAddTicker(symbol, mkt, true);
+      if (ok) {
+        if (stockCapTier === 'SMALL' && capTier === 'LARGE_MID') setCapTier('ALL');
+        setActiveTab('scanner');
+        requestAnimationFrame(() => {
+          if (window.innerWidth < 1240) {
+            document.getElementById('stock-detail-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          } else {
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }
+        });
+      }
+    },
+    [capTier]
+  );
+
+  const handleSyncPublicUniverse = useCallback(async () => {
+    const stats = await api.syncPublicUniverse();
+    setDirectoryStats(stats);
+    return stats;
+  }, []);
 
   const handleDeleteCustom = async (symbol) => {
     try {
@@ -296,11 +345,15 @@ export default function App() {
         ) : activeTab === 'sectors' ? (
           <SectorOverview
             sectorData={sectorData}
+            directoryStats={directoryStats}
             loading={sectorsLoading}
             selectedMarket={market}
             onMarketChange={setMarket}
             theme={theme}
             onJumpToStock={handleJumpToStockFromSector}
+            onScanSingleStock={handleScanSingleFromSector}
+            onSectorBatchScanned={handleSectorBatchScanned}
+            onSyncPublicUniverse={handleSyncPublicUniverse}
           />
         ) : (
           <>
@@ -318,6 +371,7 @@ export default function App() {
               feedback={feedback}
               onClearFeedback={() => setFeedback(null)}
               watchlistOnly={activeTab === 'watchlist'}
+              directoryStats={directoryStats}
             />
 
             <div className="workbench">

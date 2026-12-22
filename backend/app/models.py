@@ -230,6 +230,7 @@ class SectorOverviewItem(BaseModel):
     currency: str
     currency_symbol: str
     stock_count: int
+    total_directory_count: int = 0
     large_count: int
     mid_count: int
     small_count: int
@@ -256,6 +257,44 @@ class SectorOverviewItem(BaseModel):
     history: List[SectorFlowDay]
     constituents: List[SectorConstituentSummary]
     updated_at: str
+
+
+class DirectoryStockItem(BaseModel):
+    symbol: str
+    name: str
+    market: MarketCode
+    exchange: str
+    sector: str
+    sub_sector: str = ""
+    default_cap_tier: CapTier
+    index_group: str = ""
+    is_scanned: bool = False
+    price: Optional[float] = None
+    change_1d_pct: Optional[float] = None
+    stage_label: Optional[str] = None
+    score: Optional[int] = None
+    cap_tier: Optional[CapTier] = None
+
+
+class DirectorySearchResponse(BaseModel):
+    total_matching: int
+    total_directory: int
+    items: List[DirectoryStockItem]
+
+
+class DirectoryStatsResponse(BaseModel):
+    total: int
+    by_market: Dict[str, int]
+    scanned_count: int
+    sources: List[str]
+
+
+class SectorBatchScanResponse(BaseModel):
+    sector_id: str
+    newly_scanned: int
+    total_scanned_in_sector: int
+    total_directory_in_sector: int
+    sector: Optional[SectorOverviewItem] = None
 
 
 class MarketFlowRollup(BaseModel):

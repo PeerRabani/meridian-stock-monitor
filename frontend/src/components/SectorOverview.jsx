@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
-import { TrendingUp, TrendingDown, Activity, ArrowRight, BarChart3 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { ArrowRight, BarChart3, RefreshCw, Search, Zap, Database } from 'lucide-react';
+import { api } from '../api';
 import SectorFlowChart from './SectorFlowChart';
 import { formatPrice, formatSignedPct } from '../utils/format';
 
@@ -57,13 +58,27 @@ function MiniFlowSparkline({ history }) {
 
 export default function SectorOverview({
   sectorData,
+  directoryStats,
   loading,
   selectedMarket,
   onMarketChange,
   theme,
   onJumpToStock,
+  onScanSingleStock,
+  onSectorBatchScanned,
+  onSyncPublicUniverse,
 }) {
   const [selectedSectorId, setSelectedSectorId] = useState(null);
+  const [dirItems, setDirItems] = useState([]);
+  const [dirTotal, setDirTotal] = useState(0);
+  const [dirLimit, setDirLimit] = useState(50);
+  const [dirSearch, setDirSearch] = useState('');
+  const [dirCap, setDirCap] = useState('ALL');
+  const [dirLoading, setDirLoading] = useState(false);
+  const [batchScanning, setBatchScanning] = useState(false);
+  const [scanningSymbol, setScanningSymbol] = useState(null);
+  const [syncingDir, setSyncingDir] = useState(false);
+  const [sectorNotice, setSectorNotice] = useState('');
 
   const effectiveMarket = selectedMarket === 'NASDAQ' ? 'US' : selectedMarket;
 
@@ -80,6 +95,8 @@ export default function SectorOverview({
     }
     if (!visibleSectors.some((s) => s.sector_id === selectedSectorId)) {
       setSelectedSectorId(visibleSectors[0].sector_id);
+      setDirLimit(50);
+      setDirSearch('');
     }
   }, [visibleSectors, selectedSectorId]);
 
@@ -88,8 +105,37 @@ export default function SectorOverview({
     [visibleSectors, selectedSectorId]
   );
 
+  const loadSectorDirectory = useCallback(async () => {
+    if (!activeSector?.sector_id) return;
+    setDirLoading(true);
+    try {
+      const res = await api.getSectorDirectory(activeSector.sector_id, {
+        q: dirSearch,
+        capTier: dirCap,
+        limit: dirLimit,
+      });
+      setDirItems(res.items || []);
+      setDirTotal(res.total_matching || 0);
+    } catch {
+      setDirItems([]);
+      setDirTotal(0);
+    } finally {
+      setDirLoading(false);
+    }
+  }, [activeSector?.sector_id, dirSearch, dirCap, dirLimit]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      loadSectorDirectory();
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [loadSectorDirectory]);
+
   const handleSelectSector = (sectorId) => {
     setSelectedSectorId(sectorId);
+    setDirLimit(50);
+    setDirSearch('');
+    setSectorNotice('');
     if (window.innerWidth < 1240) {
       requestAnimationFrame(() => {
         document.getElementById('sector-detail-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -97,24 +143,75 @@ export default function SectorOverview({
     }
   };
 
+  const handleBatchScan = async () => {
+    if (!activeSector) return;
+    setBatchScanning(true);
+    setSectorNotice('');
+    try {
+      const res = await api.scanSectorBatch(activeSector.sector_id, 25);
+      await onSectorBatchScanned();
+      await loadSectorDirectory();
+      setSectorNotice(
+        res.newly_scanned > 0
+          ? `Scanned ${res.newly_scanned} more stocks in ${activeSector.sector} (${res.total_scanned_in_sector} / ${res.total_directory_in_sector} live) and updated daily inflow/outflow chart.`
+          : `All available stocks in ${activeSector.sector} are already scanned.`
+      );
+    } catch (err) {
+      setSectorNotice(`Batch scan error: ${err.message}`);
+    } finally {
+      setBatchScanning(false);
+    }
+  };
+
+  const handleScanOne = async (item) => {
+    setScanningSymbol(item.symbol);
+    try {
+      await onScanSingleStock(item.symbol, item.market, item.cap_tier || item.default_cap_tier);
+    } finally {
+      setScanningSymbol(null);
+    }
+  };
+
+  const handleSyncExchangeLists = async () => {
+    setSyncingDir(true);
+    setSectorNotice('');
+    try {
+      const stats = await onSyncPublicUniverse();
+      setSectorNotice(
+        `Synced ${stats.total.toLocaleString()} public stocks (JP: ${stats.by_market?.JP?.toLocaleString() || 0}, US: ${stats.by_market?.US?.toLocaleString() || 0}, IN: ${stats.by_market?.IN?.toLocaleString() || 0}).`
+      );
+      await loadSectorDirectory();
+    } catch (err) {
+      setSectorNotice(`Sync failed: ${err.message}`);
+    } finally {
+      setSyncingDir(false);
+    }
+  };
+
   if (loading && !sectorData) {
     return (
       <section className="table-card">
-        <div className="empty-state">Calculating daily historical investment inflows &amp; outflows across Japan, US, and India sectors...</div>
+        <div className="empty-state">
+          Calculating daily historical investment inflows &amp; outflows across all Japan, US, and India sectors...
+        </div>
       </section>
     );
   }
 
   const rollups = sectorData?.markets || [];
+  const remainingUnscanned = activeSector
+    ? Math.max(0, (activeSector.total_directory_count || activeSector.stock_count) - activeSector.stock_count)
+    : 0;
 
   return (
     <div className="sector-page">
       {/* Market-Level Money Flow Rollups */}
       <section className="market-rollup-grid" aria-label="Market-level investment flow overview">
         {rollups.map((m) => {
-          const isSelected = selectedMarket === m.market;
+          const isSelected = effectiveMarket === m.market;
           const n5Cls = m.net_flow_5d >= 0 ? 'pos' : 'neg';
           const tdCls = m.today_net_flow >= 0 ? 'pos' : 'neg';
+          const dirCnt = directoryStats?.by_market?.[m.market];
           return (
             <button
               key={m.market}
@@ -129,7 +226,9 @@ export default function SectorOverview({
                     <span>{m.market_name}</span>
                     <span className="tag tag-market">{m.broker_name}</span>
                   </div>
-                  <div className="detail-subtitle">Click to filter sectors</div>
+                  <div className="detail-subtitle mono">
+                    {dirCnt ? `${dirCnt.toLocaleString()} public stocks indexed` : 'Click to filter sectors'}
+                  </div>
                 </div>
                 <div style={{ textAlign: 'right' }}>
                   <div className={`mono ${n5Cls}`} style={{ fontSize: 15, fontWeight: 700 }}>
@@ -142,42 +241,58 @@ export default function SectorOverview({
               </div>
               <p className="rollup-summary">{m.market_summary}</p>
               <div className="rollup-foot mono">
-                <span className="pos">▲ Inflow: {m.top_inflow_sector}</span>
-                <span className="neg">▼ Outflow: {m.top_outflow_sector}</span>
+                <span className="pos">▲ Leader: {m.top_inflow_sector}</span>
+                <span className="neg">▼ Laggard: {m.top_outflow_sector}</span>
               </div>
             </button>
           );
         })}
       </section>
 
-      {/* Market filter pills */}
-      <div className="toolbar-card" style={{ marginBottom: 14 }}>
+      {/* Market filter pills & public directory sync */}
+      <div className="toolbar-card" style={{ marginBottom: 4 }}>
         <div className="toolbar-row">
           <div className="filter-group">
             {[
-              { id: 'ALL', label: 'All Markets (18 Sectors)' },
-              { id: 'JP', label: 'Japan Sectors (JPY)' },
-              { id: 'US', label: 'US Sectors (USD)' },
-              { id: 'IN', label: 'India Sectors (INR)' },
+              { id: 'ALL', label: `All Markets (${sectorData?.sectors?.length || 0} Sectors)` },
+              { id: 'JP', label: 'Japan JPX Sectors (JPY)' },
+              { id: 'US', label: 'US GICS Sectors (USD)' },
+              { id: 'IN', label: 'India NSE Sectors (INR)' },
             ].map((opt) => (
               <button
                 key={opt.id}
                 id={`sector-filter-${opt.id}`}
                 type="button"
-                className={`chip ${selectedMarket === opt.id ? 'active' : ''}`}
+                className={`chip ${effectiveMarket === opt.id ? 'active' : ''}`}
                 onClick={() => onMarketChange(opt.id)}
               >
                 {opt.label}
               </button>
             ))}
           </div>
-          <span className="table-sub">
-            Click any sector card to inspect its daily historical inflow/outflow chart pattern &amp; summary
-          </span>
+
+          <div className="search-add-group">
+            {directoryStats && (
+              <span className="table-sub mono">
+                <Database size={12} style={{ marginRight: 4, verticalAlign: '-2px' }} />
+                {directoryStats.total.toLocaleString()} public stocks · {directoryStats.scanned_count} live scanned
+              </span>
+            )}
+            <button
+              id="btn-sync-public-dir"
+              type="button"
+              className="btn btn-sm"
+              onClick={handleSyncExchangeLists}
+              disabled={syncingDir}
+            >
+              <RefreshCw size={12} className={syncingDir ? 'spin' : ''} />
+              {syncingDir ? 'Syncing Exchanges...' : 'Sync Exchange Lists'}
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* Main Split: Sector Cards Grid (left) + Deep-Dive Flow Chart & Summary (right) */}
+      {/* Main Split: Sector Cards Grid (left) + Deep-Dive Flow Chart & Full Sector Directory (right) */}
       <div className="sector-workbench">
         <section className="sector-grid" aria-label="Sector money flow cards">
           {visibleSectors.map((sec) => {
@@ -236,7 +351,7 @@ export default function SectorOverview({
                     {' · '}1M <strong className={sec.return_20d_pct >= 0 ? 'pos' : 'neg'}>{formatSignedPct(sec.return_20d_pct, 1)}</strong>
                   </span>
                   <span className="mono muted">
-                    Breadth {Math.round(sec.breadth_above_ema20_pct)}% · {sec.stock_count} stocks
+                    {sec.stock_count} / {(sec.total_directory_count || sec.stock_count).toLocaleString()} stocks
                   </span>
                 </div>
               </button>
@@ -262,8 +377,9 @@ export default function SectorOverview({
                     <span className="tag tag-market">{activeSector.market_name}</span>
                   </h2>
                   <div className="detail-subtitle">
-                    {activeSector.large_count} Large · {activeSector.mid_count} Mid · {activeSector.small_count} Small ·{' '}
-                    {activeSector.breakout_count} active breakout/coil setups
+                    {activeSector.stock_count} live scanned of{' '}
+                    <strong>{(activeSector.total_directory_count || activeSector.stock_count).toLocaleString()}</strong>{' '}
+                    public stocks · {activeSector.breakout_count} active setups
                   </div>
                 </div>
                 <div className="detail-price-box">
@@ -351,46 +467,129 @@ export default function SectorOverview({
               </div>
             </div>
 
-            {/* Sector Constituents (click to open stock chart in Scanner) */}
+            {/* Full Sector Public Stock Directory + On-Demand Batch Scan */}
             <div className="detail-section">
-              <h3 className="section-heading">
-                <span>Tracked Stocks in {activeSector.sector}</span>
-                <span className="muted">Tap stock for candlestick chart</span>
-              </h3>
-              <div className="constituent-list">
-                {activeSector.constituents.map((c) => (
+              <div className="section-heading" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <span>
+                  All Public Stocks in {activeSector.sector} ({dirTotal.toLocaleString()})
+                </span>
+                {remainingUnscanned > 0 && (
                   <button
-                    key={c.symbol}
+                    id="btn-scan-sector-batch"
                     type="button"
-                    className="constituent-row"
-                    onClick={() => onJumpToStock(c.symbol, c.cap_tier)}
+                    className="btn btn-primary btn-sm"
+                    onClick={handleBatchScan}
+                    disabled={batchScanning}
                   >
-                    <div className="stock-sym-row">
-                      <span className="stock-symbol">{c.symbol}</span>
-                      <span
-                        className={`tag ${
-                          c.cap_tier === 'LARGE'
-                            ? 'tag-large'
-                            : c.cap_tier === 'MID'
-                              ? 'tag-mid'
-                              : 'tag-small'
-                        }`}
-                      >
-                        {c.cap_tier === 'LARGE' ? 'LG' : c.cap_tier === 'MID' ? 'MD' : 'SM'}
-                      </span>
-                      <span className="muted" style={{ fontSize: 11.5 }}>{c.name}</span>
-                    </div>
-                    <div className="constituent-right mono">
-                      <span>{formatPrice(c.price, activeSector.currency_symbol, activeSector.market)}</span>
-                      <span className={c.change_1d_pct >= 0 ? 'pos' : 'neg'}>
-                        {formatSignedPct(c.change_1d_pct, 1)}
-                      </span>
-                      <span className="tag tag-market">Score {c.score}</span>
-                      <ArrowRight size={12} className="muted" />
-                    </div>
+                    <Zap size={12} />
+                    {batchScanning
+                      ? 'Scanning Next 25...'
+                      : `Scan +${Math.min(25, remainingUnscanned)} More (${remainingUnscanned} left)`}
                   </button>
-                ))}
+                )}
               </div>
+
+              {sectorNotice && (
+                <div className="feedback-banner success" style={{ marginBottom: 8 }}>
+                  <span>{sectorNotice}</span>
+                </div>
+              )}
+
+              <div className="sector-dir-controls">
+                <div className="input-box" style={{ flex: 1 }}>
+                  <Search size={13} className="muted" />
+                  <input
+                    id="input-sector-dir-search"
+                    type="text"
+                    placeholder={`Search all ${dirTotal} stocks in ${activeSector.sector}...`}
+                    value={dirSearch}
+                    onChange={(e) => setDirSearch(e.target.value)}
+                    style={{ width: '100%' }}
+                  />
+                </div>
+                <div className="filter-group" style={{ width: 'auto' }}>
+                  {['ALL', 'LARGE', 'MID', 'SMALL'].map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      className={`chart-toggle ${dirCap === c ? 'active' : ''}`}
+                      onClick={() => setDirCap(c)}
+                    >
+                      {c === 'ALL' ? 'All' : c === 'LARGE' ? 'LG' : c === 'MID' ? 'MD' : 'SM'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="constituent-list" style={{ maxHeight: 320, overflowY: 'auto' }}>
+                {dirLoading && dirItems.length === 0 ? (
+                  <div className="empty-state" style={{ padding: 20 }}>Loading sector directory...</div>
+                ) : (
+                  dirItems.map((item) => {
+                    const tier = item.cap_tier || item.default_cap_tier;
+                    const tierCls =
+                      tier === 'LARGE' ? 'tag-large' : tier === 'MID' ? 'tag-mid' : 'tag-small';
+                    const tierShort = tier === 'LARGE' ? 'LG' : tier === 'MID' ? 'MD' : 'SM';
+                    const isBusy = scanningSymbol === item.symbol;
+
+                    return (
+                      <button
+                        key={item.symbol}
+                        type="button"
+                        className="constituent-row"
+                        disabled={isBusy}
+                        onClick={() =>
+                          item.is_scanned
+                            ? onJumpToStock(item.symbol, tier)
+                            : handleScanOne(item)
+                        }
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div className="stock-sym-row">
+                            <span className="stock-symbol">{item.symbol}</span>
+                            <span className={`tag ${tierCls}`}>{tierShort}</span>
+                            <span className="muted" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                              {item.name}
+                            </span>
+                          </div>
+                          {item.sub_sector && (
+                            <div className="muted" style={{ fontSize: 10.5, marginTop: 1 }}>
+                              {item.exchange} · {item.sub_sector}
+                            </div>
+                          )}
+                        </div>
+                        <div className="constituent-right mono">
+                          {item.is_scanned ? (
+                            <>
+                              <span>{formatPrice(item.price, activeSector.currency_symbol, activeSector.market)}</span>
+                              <span className={(item.change_1d_pct ?? 0) >= 0 ? 'pos' : 'neg'}>
+                                {formatSignedPct(item.change_1d_pct, 1)}
+                              </span>
+                              <span className="tag tag-market">Score {item.score}</span>
+                              <ArrowRight size={12} className="muted" />
+                            </>
+                          ) : (
+                            <span className="tag tag-large">
+                              {isBusy ? 'Scanning...' : '+ Scan Live'}
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+
+              {dirItems.length < dirTotal && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ width: '100%', marginTop: 8 }}
+                  onClick={() => setDirLimit((n) => Math.min(n + 50, 300))}
+                >
+                  Load More ({dirItems.length} of {dirTotal.toLocaleString()} shown)
+                </button>
+              )}
             </div>
 
             {/* Historical Daily Inflow / Outflow Ledger */}
