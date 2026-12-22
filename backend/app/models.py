@@ -1,9 +1,9 @@
-"""Pydantic schemas for Meridian Tri-Market Stock Monitor."""
+"""Pydantic schemas for Meridian Tri-Market Stock & Sector Flow Monitor."""
 
 from typing import Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
-from .config import MarketCode
+from .config import CapTier, MarketCode
 
 
 BreakoutStage = Literal[
@@ -13,6 +13,14 @@ BreakoutStage = Literal[
     "PULLBACK_EMA20",
     "EXTENDED",
     "NEUTRAL",
+]
+
+FlowRegime = Literal[
+    "STRONG_INFLOW",
+    "ACCUMULATION",
+    "ROTATION",
+    "DISTRIBUTION",
+    "HEAVY_OUTFLOW",
 ]
 
 
@@ -55,7 +63,7 @@ class TechnicalMetrics(BaseModel):
     squeeze_on: bool
     squeeze_fired: bool
     squeeze_bars: int
-    vcp_tightness: float  # 0-100 higher = tighter volatility contraction
+    vcp_tightness: float
 
 
 class FundamentalMetrics(BaseModel):
@@ -84,7 +92,7 @@ class RelativeStrengthMetrics(BaseModel):
     benchmark_return_3m: float
     alpha_1m: float
     alpha_3m: float
-    rs_rating: int  # 1-99 percentile within market universe
+    rs_rating: int
 
 
 class TradePlan(BaseModel):
@@ -104,10 +112,10 @@ class TradePlan(BaseModel):
 
 class ScoreBreakdown(BaseModel):
     total: int
-    breakout_volume: int   # 0-35
-    momentum_squeeze: int  # 0-25
-    fundamentals: int      # 0-20
-    relative_strength: int # 0-20
+    breakout_volume: int
+    momentum_squeeze: int
+    fundamentals: int
+    relative_strength: int
     signals: List[str]
     warnings: List[str]
 
@@ -129,7 +137,7 @@ class StockAnalysis(BaseModel):
     currency: str
     currency_symbol: str
     sector: str
-    cap_tier: Literal["LARGE", "MID"]
+    cap_tier: CapTier
     price: float
     change_1d_pct: float
     change_5d_pct: float
@@ -153,7 +161,9 @@ class StockDetailResponse(StockAnalysis):
 
 
 class MarketBenchmarkStatus(BaseModel):
+    benchmark_id: str = ""
     market: MarketCode
+    filter_exchange: Optional[str] = None
     name: str
     exchange: str
     broker_name: str
@@ -166,9 +176,11 @@ class MarketBenchmarkStatus(BaseModel):
     session_hours: str
     large_cap_label: str
     mid_cap_label: str
+    small_cap_label: str
     small_cap_rule: str
     lot_size: int
     stock_count: int
+    small_cap_count: int = 0
     breakout_count: int
 
 
@@ -180,9 +192,98 @@ class ScreenerResponse(BaseModel):
     excluded_small_caps: List[Dict[str, str]] = Field(default_factory=list)
 
 
+# --- Sector Overview & Daily Investment Inflow / Outflow Models ---
+
+class SectorFlowDay(BaseModel):
+    time: str
+    inflow: float
+    outflow: float
+    net_flow: float
+    cumulative_flow: float
+    turnover: float
+    return_1d_pct: float
+
+
+class SectorConstituentSummary(BaseModel):
+    symbol: str
+    name: str
+    cap_tier: CapTier
+    price: float
+    change_1d_pct: float
+    stage_label: str
+    score: int
+    rvol: float
+
+
+class SectorSummaryCommentary(BaseModel):
+    headline: str
+    pattern_name: str
+    flow_narrative: str
+    trading_takeaway: str
+
+
+class SectorOverviewItem(BaseModel):
+    sector_id: str
+    market: MarketCode
+    market_name: str
+    sector: str
+    currency: str
+    currency_symbol: str
+    stock_count: int
+    large_count: int
+    mid_count: int
+    small_count: int
+    breakout_count: int
+    breadth_above_ema20_pct: float
+    return_1d_pct: float
+    return_5d_pct: float
+    return_20d_pct: float
+    today_inflow: float
+    today_outflow: float
+    today_net_flow: float
+    today_inflow_fmt: str
+    today_outflow_fmt: str
+    today_net_flow_fmt: str
+    net_flow_5d: float
+    net_flow_5d_fmt: str
+    net_flow_20d: float
+    net_flow_20d_fmt: str
+    cmf_20: float
+    inflow_streak: int
+    flow_regime: FlowRegime
+    flow_regime_label: str
+    summary: SectorSummaryCommentary
+    history: List[SectorFlowDay]
+    constituents: List[SectorConstituentSummary]
+    updated_at: str
+
+
+class MarketFlowRollup(BaseModel):
+    market: MarketCode
+    market_name: str
+    currency_symbol: str
+    broker_name: str
+    today_net_flow: float
+    today_net_flow_fmt: str
+    net_flow_5d: float
+    net_flow_5d_fmt: str
+    net_flow_20d: float
+    net_flow_20d_fmt: str
+    top_inflow_sector: str
+    top_outflow_sector: str
+    market_summary: str
+
+
+class SectorsResponse(BaseModel):
+    markets: List[MarketFlowRollup]
+    sectors: List[SectorOverviewItem]
+    last_refreshed: Optional[str] = None
+
+
 class AddTickerRequest(BaseModel):
     symbol: str
     market: Optional[MarketCode] = None
+    allow_small_cap: bool = True
 
 
 class WatchlistUpdateRequest(BaseModel):

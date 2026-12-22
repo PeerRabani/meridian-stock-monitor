@@ -1,4 +1,4 @@
-"""Live Yahoo Finance data provider (crumb-free v8 chart + fundamentals timeseries) with Cap-Tier gate."""
+"""Live Yahoo Finance data provider (crumb-free v8 chart + fundamentals timeseries) with Large/Mid/Small cap classification and Sector Flow aggregation."""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ from .analytics import (
     classify_stage,
     compute_period_returns,
     compute_technicals_and_candles,
-    format_market_cap,
     score_stock,
 )
 from .brokers.moomoo import MoomooConnector
@@ -26,6 +25,8 @@ from .brokers.zerodha import ZerodhaKiteConnector
 from .config import (
     DEFAULT_UNIVERSE,
     MARKETS,
+    NASDAQ_BENCHMARK_NAME,
+    NASDAQ_BENCHMARK_SYMBOL,
     MarketCode,
     classify_market_cap,
     normalize_symbol,
@@ -37,16 +38,20 @@ from .database import (
     get_watchlist_map,
     list_custom_tickers,
     load_all_scan_entries,
+    load_sector_snapshot,
     save_cached_fundamentals,
     save_scan_entry,
+    save_sector_snapshot,
 )
 from .models import (
     MarketBenchmarkStatus,
     RelativeStrengthMetrics,
     ScreenerResponse,
+    SectorsResponse,
     StockAnalysis,
     StockDetailResponse,
 )
+from .sector_analytics import compute_sector_overviews
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +81,7 @@ FUNDAMENTAL_TYPES = ",".join(
 
 
 class SmallCapExcludedError(Exception):
-    """Raised when a requested ticker falls below the market's Mid-Cap minimum threshold."""
+    """Raised when Small Caps are disabled and a user tries to add a Small Cap ticker."""
 
 
 class TickerNotFoundError(Exception):
@@ -112,7 +117,6 @@ async def _fetch_chart(client: httpx.AsyncClient, symbol: str) -> Optional[Tuple
                 index=pd.to_datetime(timestamps, unit="s", utc=True),
             )
             df = df.dropna(subset=["Open", "High", "Low", "Close"])
-            # Deduplicate same trading dates (intraday latest bar vs daily bar)
             df.index = df.index.normalize()
             df = df[~df.index.duplicated(keep="last")].sort_index()
             if len(df) < 30:
@@ -149,7 +153,6 @@ async def _fetch_fundamentals_info(
     if not force_refresh:
         cached = get_cached_fundamentals(symbol, max_age_hours=12)
         if cached is not None:
-            # Update live market cap & P/E using latest price if shares are cached
             shares = cached.get("_shares")
             if shares and last_price > 0:
                 live_cap = shares * last_price
@@ -163,7 +166,7 @@ async def _fetch_fundamentals_info(
             return cached
 
     now_ts = int(datetime.now(timezone.utc).timestamp())
-    start_ts = now_ts - 60 * 60 * 24 * 600  # ~20 months
+    start_ts = now_ts - 60 * 60 * 24 * 600
     url = (
         f"https://query2.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{symbol}"
         f"?type={FUNDAMENTAL_TYPES}&period1={start_ts}&period2={now_ts + 86400 * 30}"
@@ -204,31 +207,25 @@ async def _fetch_fundamentals_info(
                     info["priceToSalesTrailing12Months"] = mcap / ttm_rev
                     info["_ttm_revenue"] = ttm_rev
 
-            # ROE
             if ttm_ni is not None and eq_q and eq_q[-1][1] > 0:
                 info["returnOnEquity"] = ttm_ni / eq_q[-1][1]
 
-            # Operating Margin
             if op_q and rev_q and rev_q[-1][1] > 0:
                 info["operatingMargins"] = op_q[-1][1] / rev_q[-1][1]
 
-            # Debt to Equity (%)
             if debt_q and eq_q and eq_q[-1][1] > 0:
                 info["debtToEquity"] = (debt_q[-1][1] / eq_q[-1][1]) * 100.0
 
-            # YoY Quarterly Earnings Growth
             if len(ni_q) >= 5 and abs(ni_q[-5][1]) > 0:
                 info["earningsQuarterlyGrowth"] = (ni_q[-1][1] - ni_q[-5][1]) / abs(ni_q[-5][1])
             elif len(ni_q) >= 2 and abs(ni_q[-2][1]) > 0:
                 info["earningsQuarterlyGrowth"] = (ni_q[-1][1] - ni_q[-2][1]) / abs(ni_q[-2][1])
 
-            # YoY Quarterly Revenue Growth
             if len(rev_q) >= 5 and abs(rev_q[-5][1]) > 0:
                 info["revenueGrowth"] = (rev_q[-1][1] - rev_q[-5][1]) / abs(rev_q[-5][1])
             elif len(rev_q) >= 2 and abs(rev_q[-2][1]) > 0:
                 info["revenueGrowth"] = (rev_q[-1][1] - rev_q[-2][1]) / abs(rev_q[-2][1])
 
-            # Forward P/E & PEG approximation from earnings momentum when positive
             if info.get("trailingPE") and info.get("earningsQuarterlyGrowth") is not None:
                 eg = info["earningsQuarterlyGrowth"]
                 capped_growth = max(-0.35, min(0.60, eg))
@@ -237,13 +234,11 @@ async def _fetch_fundamentals_info(
                 if eg > 0.04:
                     info["pegRatio"] = info["trailingPE"] / (min(eg, 0.85) * 100.0)
 
-            # Estimate next earnings date from latest reported quarter-end (+91d + ~35d reporting lag)
             latest_quarter_str = (rev_q[-1][0] if rev_q else (ni_q[-1][0] if ni_q else None))
             if latest_quarter_str:
                 try:
                     q_end = datetime.strptime(latest_quarter_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
                     now_dt = datetime.now(timezone.utc)
-                    # Roll forward in 91-day quarterly cycles until we find the next upcoming release window
                     est_release = q_end + timedelta(days=38)
                     while est_release.date() < now_dt.date():
                         q_end = q_end + timedelta(days=91)
@@ -293,12 +288,12 @@ def _session_elapsed_ratio(market: MarketCode, last_bar_date: pd.Timestamp) -> f
 
 
 class MarketScannerService:
-    """Orchestrates live scanning, Large/Mid-Cap filtering, RS rankings, and SQLite caching."""
+    """Orchestrates live scanning across Large/Mid/Optional Small Caps, RS rankings, Sector Flows, and SQLite caching."""
 
     def __init__(self) -> None:
         self._last_refreshed: Optional[str] = None
         self._benchmark_cache: Dict[MarketCode, Dict[str, Any]] = {}
-        self._excluded_small_caps: List[Dict[str, str]] = []
+        self._df_cache: Dict[str, pd.DataFrame] = {}
         self._refresh_lock = asyncio.Lock()
 
     def _get_broker_links(self, symbol: str, market: MarketCode):
@@ -321,6 +316,7 @@ class MarketScannerService:
                     "name": s.name,
                     "sector": s.sector,
                     "default_cap_tier": s.default_cap_tier,
+                    "exchange": s.exchange or MARKETS[s.market].exchange,
                     "is_custom": False,
                 }
             )
@@ -337,32 +333,39 @@ class MarketScannerService:
                     "name": c["name"],
                     "sector": c["sector"],
                     "default_cap_tier": "MID",
+                    "exchange": MARKETS[c["market"]].exchange,
                     "is_custom": True,
                 }
             )
         return items
 
-    async def _fetch_benchmarks(self, client: httpx.AsyncClient) -> Dict[MarketCode, Dict[str, Any]]:
-        async def _one(m_code: MarketCode):
-            cfg = MARKETS[m_code]
-            res = await _fetch_chart(client, cfg.benchmark_symbol)
+    async def _fetch_benchmarks(self, client: httpx.AsyncClient) -> Dict[str, Dict[str, Any]]:
+        targets: List[Tuple[str, str]] = [
+            ("US", MARKETS["US"].benchmark_symbol),
+            ("NASDAQ", NASDAQ_BENCHMARK_SYMBOL),
+            ("JP", MARKETS["JP"].benchmark_symbol),
+            ("IN", MARKETS["IN"].benchmark_symbol),
+        ]
+
+        async def _one(key: str, bm_sym: str):
+            res = await _fetch_chart(client, bm_sym)
             if not res:
-                return m_code, {"price": None, "change_1d": None, "ret_1m": 0.0, "ret_3m": 0.0}
-            df, meta = res
+                return key, {"price": None, "change_1d": None, "ret_1m": 0.0, "ret_3m": 0.0}
+            df, _meta = res
             last = float(df["Close"].iloc[-1])
             prev = float(df["Close"].iloc[-2]) if len(df) >= 2 else last
             chg = ((last - prev) / prev * 100.0) if prev > 0 else 0.0
             r1m, r3m = compute_period_returns(df)
-            return m_code, {
+            return key, {
                 "price": round(last, 2),
                 "change_1d": round(chg, 2),
                 "ret_1m": r1m,
                 "ret_3m": r3m,
             }
 
-        results = await asyncio.gather(*[_one(m) for m in ("US", "JP", "IN")])
-        for m_code, data in results:
-            self._benchmark_cache[m_code] = data
+        results = await asyncio.gather(*[_one(k, s) for k, s in targets])
+        for key, data in results:
+            self._benchmark_cache[key] = data
         return self._benchmark_cache
 
     async def refresh_universe(
@@ -373,7 +376,7 @@ class MarketScannerService:
         async with self._refresh_lock:
             universe = self._get_full_universe(market_filter)
             watchlist_map = get_watchlist_map()
-            sem = asyncio.Semaphore(10)
+            sem = asyncio.Semaphore(12)
 
             async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True) as client:
                 benchmarks = await self._fetch_benchmarks(client)
@@ -381,7 +384,6 @@ class MarketScannerService:
                 async def _process_one(entry: Dict[str, Any]):
                     async with sem:
                         sym = entry["symbol"]
-                        mkt: MarketCode = entry["market"]
                         chart_res = await _fetch_chart(client, sym)
                         if not chart_res:
                             return None
@@ -394,43 +396,41 @@ class MarketScannerService:
 
                 raw_results = await asyncio.gather(*[_process_one(u) for u in universe])
 
-            # Stage 1: Compute technicals, fundamentals, raw returns, and enforce Large/Mid-Cap gate
             staged: List[Dict[str, Any]] = []
-            excluded: List[Dict[str, str]] = []
-
             for item in raw_results:
                 if not item:
                     continue
                 entry, df, meta, info = item
                 sym = entry["symbol"]
                 mkt: MarketCode = entry["market"]
-                cfg = MARKETS[mkt]
+                self._df_cache[sym] = df
                 try:
-                    tech, candles, chg_1d, chg_5d = compute_technicals_and_candles(df, _session_elapsed_ratio(mkt, df.index[-1]))
+                    tech, candles, chg_1d, chg_5d = compute_technicals_and_candles(
+                        df, _session_elapsed_ratio(mkt, df.index[-1])
+                    )
                 except Exception as exc:
                     logger.warning("Analytics skipped for %s: %s", sym, exc)
                     continue
 
                 price = round(float(df["Close"].iloc[-1]), 2)
                 fund = build_fundamentals(mkt, info)
-
-                # STRICT LARGE + MID CAP EXCLUSION GATE
                 detected_tier = classify_market_cap(mkt, fund.market_cap)
-                if detected_tier == "SMALL":
-                    excluded.append(
-                        {
-                            "symbol": sym,
-                            "market": mkt,
-                            "name": entry["name"],
-                            "market_cap": fund.market_cap_formatted,
-                            "reason": f"Excluded Small Cap ({cfg.small_cap_rule})",
-                        }
-                    )
-                    continue
-
                 cap_tier = detected_tier or entry["default_cap_tier"]
+
+                # Resolve NASDAQ vs NYSE exchange accurately for US stocks
+                exch = entry.get("exchange") or MARKETS[mkt].exchange
+                if mkt == "US" and exch == MARKETS["US"].exchange:
+                    meta_ex = str(meta.get("exchangeName") or "").upper()
+                    if "NAS" in meta_ex or "NMS" in meta_ex or "NGM" in meta_ex:
+                        exch = "NASDAQ"
+                    elif "NYQ" in meta_ex or "NYSE" in meta_ex:
+                        exch = "NYSE"
+
+                use_nasdaq_bm = mkt == "US" and exch == "NASDAQ" and "NASDAQ" in benchmarks
+                bm_key = "NASDAQ" if use_nasdaq_bm else mkt
+                bm = benchmarks.get(bm_key, {"ret_1m": 0.0, "ret_3m": 0.0})
+
                 ret_1m, ret_3m = compute_period_returns(df)
-                bm = benchmarks.get(mkt, {"ret_1m": 0.0, "ret_3m": 0.0})
                 alpha_1m = round(ret_1m - bm["ret_1m"], 2)
                 alpha_3m = round(ret_3m - bm["ret_3m"], 2)
                 rs_raw = 0.6 * alpha_1m + 0.4 * alpha_3m
@@ -438,6 +438,8 @@ class MarketScannerService:
                 staged.append(
                     {
                         "entry": entry,
+                        "exchange": exch,
+                        "use_nasdaq_bm": use_nasdaq_bm,
                         "price": price,
                         "chg_1d": chg_1d,
                         "chg_5d": chg_5d,
@@ -456,7 +458,6 @@ class MarketScannerService:
                     }
                 )
 
-            # Stage 2: Compute within-market percentile RS Ratings (1–99)
             by_market: Dict[MarketCode, List[Dict[str, Any]]] = {"US": [], "JP": [], "IN": []}
             for row in staged:
                 by_market[row["entry"]["market"]].append(row)
@@ -476,9 +477,12 @@ class MarketScannerService:
                     else:
                         rs_rating = 60 if g["rs_raw"] >= 0 else 40
 
+                    bm_sym = NASDAQ_BENCHMARK_SYMBOL if g["use_nasdaq_bm"] else cfg.benchmark_symbol
+                    bm_name = NASDAQ_BENCHMARK_NAME if g["use_nasdaq_bm"] else cfg.benchmark_name
+
                     rs_metrics = RelativeStrengthMetrics(
-                        benchmark_symbol=cfg.benchmark_symbol,
-                        benchmark_name=cfg.benchmark_name,
+                        benchmark_symbol=bm_sym,
+                        benchmark_name=bm_name,
                         stock_return_1m=g["ret_1m"],
                         stock_return_3m=g["ret_3m"],
                         benchmark_return_1m=g["bm_ret_1m"],
@@ -491,13 +495,15 @@ class MarketScannerService:
                     stage, stage_label = classify_stage(g["price"], g["tech"])
                     trade_plan = build_trade_plan(mkt, g["price"], g["tech"], stage)
                     score = score_stock(g["price"], g["tech"], g["fund"], rs_metrics, stage)
+                    if g["cap_tier"] == "SMALL" and "Small Cap — higher volatility" not in score.warnings:
+                        score.warnings.append("Small Cap — higher volatility")
                     sym = g["entry"]["symbol"]
 
                     analysis = StockAnalysis(
                         symbol=sym,
                         name=g["display_name"],
                         market=mkt,
-                        exchange=cfg.exchange,
+                        exchange=g["exchange"],
                         currency=cfg.currency,
                         currency_symbol=cfg.currency_symbol,
                         sector=g["entry"]["sector"],
@@ -526,14 +532,27 @@ class MarketScannerService:
                     )
 
             self._last_refreshed = now_iso
-            if not market_filter:
-                self._excluded_small_caps = excluded
+
+            # Recompute and persist daily historical sector inflows/outflows
+            all_cached = self.get_cached_screener().stocks
+            rollups, sectors = compute_sector_overviews(all_cached, self._df_cache)
+            if sectors:
+                sector_resp = SectorsResponse(
+                    markets=rollups,
+                    sectors=sectors,
+                    last_refreshed=now_iso,
+                )
+                save_sector_snapshot(sector_resp.model_dump())
+
             return self.get_cached_screener()
 
     async def add_and_validate_custom_ticker(
-        self, raw_symbol: str, market_hint: Optional[MarketCode] = None
+        self,
+        raw_symbol: str,
+        market_hint: Optional[MarketCode] = None,
+        allow_small_cap: bool = True,
     ) -> StockDetailResponse:
-        """Fetch a user-requested ticker, enforce Large/Mid-Cap gate, and store if eligible."""
+        """Fetch a user-requested ticker, classify its cap tier, and store it."""
         sym, mkt = normalize_symbol(raw_symbol, market_hint)
         cfg = MARKETS[mkt]
 
@@ -546,36 +565,44 @@ class MarketScannerService:
                     f"Could not find market data for '{sym}' on {cfg.exchange}. Check symbol format (e.g., NVDA, 7203.T, RELIANCE.NS)."
                 )
             df, meta = chart_res
+            self._df_cache[sym] = df
             price = round(float(df["Close"].iloc[-1]), 2)
             info = await _fetch_fundamentals_info(client, sym, price, force_refresh=True)
 
         fund = build_fundamentals(mkt, info)
-        cap_tier = classify_market_cap(mkt, fund.market_cap)
-        if cap_tier == "SMALL":
+        cap_tier = classify_market_cap(mkt, fund.market_cap) or "SMALL"
+        if cap_tier == "SMALL" and not allow_small_cap:
             raise SmallCapExcludedError(
-                f"{sym} has a market cap of {fund.market_cap_formatted}, which is classified as Small Cap in {cfg.name} "
-                f"({cfg.small_cap_rule}). Only Large-Cap ({cfg.large_cap_label}) and Mid-Cap ({cfg.mid_cap_label}) stocks are permitted."
-            )
-        if cap_tier is None:
-            raise SmallCapExcludedError(
-                f"Could not verify market cap for {sym} to guarantee Large/Mid-Cap eligibility ({cfg.small_cap_rule})."
+                f"{sym} ({fund.market_cap_formatted}) is a Small Cap ({cfg.small_cap_label}). "
+                f"Turn on 'Small Caps: ON' in the cap selector to add Small Cap stocks."
             )
 
         name = meta.get("shortName") or meta.get("longName") or sym
         sector = "Custom Watch"
         add_custom_ticker(sym, mkt, name, sector)
 
-        tech, candles, chg_1d, chg_5d = compute_technicals_and_candles(df, _session_elapsed_ratio(mkt, df.index[-1]))
+        exch = cfg.exchange
+        if mkt == "US":
+            meta_ex = str(meta.get("exchangeName") or "").upper()
+            if "NAS" in meta_ex or "NMS" in meta_ex or "NGM" in meta_ex:
+                exch = "NASDAQ"
+            elif "NYQ" in meta_ex or "NYSE" in meta_ex:
+                exch = "NYSE"
+
+        use_nasdaq = mkt == "US" and exch == "NASDAQ" and "NASDAQ" in self._benchmark_cache
+        tech, candles, chg_1d, chg_5d = compute_technicals_and_candles(
+            df, _session_elapsed_ratio(mkt, df.index[-1])
+        )
         ret_1m, ret_3m = compute_period_returns(df)
-        bm = self._benchmark_cache.get(mkt, {"ret_1m": 0.0, "ret_3m": 0.0})
+        bm = self._benchmark_cache.get("NASDAQ" if use_nasdaq else mkt, {"ret_1m": 0.0, "ret_3m": 0.0})
         alpha_1m = round(ret_1m - bm["ret_1m"], 2)
         alpha_3m = round(ret_3m - bm["ret_3m"], 2)
         rs_raw = 0.6 * alpha_1m + 0.4 * alpha_3m
         rs_rating = int(np.clip(round(50 + rs_raw * 2.2), 1, 99))
 
         rs_metrics = RelativeStrengthMetrics(
-            benchmark_symbol=cfg.benchmark_symbol,
-            benchmark_name=cfg.benchmark_name,
+            benchmark_symbol=NASDAQ_BENCHMARK_SYMBOL if use_nasdaq else cfg.benchmark_symbol,
+            benchmark_name=NASDAQ_BENCHMARK_NAME if use_nasdaq else cfg.benchmark_name,
             stock_return_1m=ret_1m,
             stock_return_3m=ret_3m,
             benchmark_return_1m=bm["ret_1m"],
@@ -587,6 +614,8 @@ class MarketScannerService:
         stage, stage_label = classify_stage(price, tech)
         trade_plan = build_trade_plan(mkt, price, tech, stage)
         score = score_stock(price, tech, fund, rs_metrics, stage)
+        if cap_tier == "SMALL":
+            score.warnings.append("Small Cap — higher volatility")
         now_iso = datetime.now(timezone.utc).isoformat()
         watchlist_map = get_watchlist_map()
 
@@ -594,7 +623,7 @@ class MarketScannerService:
             symbol=sym,
             name=name,
             market=mkt,
-            exchange=cfg.exchange,
+            exchange=exch,
             currency=cfg.currency,
             currency_symbol=cfg.currency_symbol,
             sector=sector,
@@ -631,7 +660,6 @@ class MarketScannerService:
             entry["in_watchlist"] = entry["symbol"] in watchlist_map
             stocks.append(StockAnalysis(**entry))
 
-        # Sort by composite conviction score descending
         stocks.sort(key=lambda s: (s.score.total, s.technicals.rvol), reverse=True)
 
         benchmarks: List[MarketBenchmarkStatus] = []
@@ -640,12 +668,15 @@ class MarketScannerService:
             bm = self._benchmark_cache.get(m_code, {})
             is_open, local_time, session_hours = _market_session_status(m_code)
             m_stocks = [s for s in stocks if s.market == m_code]
+            m_small = [s for s in m_stocks if s.cap_tier == "SMALL"]
             m_breakouts = [
                 s for s in m_stocks if s.stage in ("BREAKOUT_CONFIRMED", "SQUEEZE_COIL", "PRE_BREAKOUT")
             ]
             benchmarks.append(
                 MarketBenchmarkStatus(
+                    benchmark_id=m_code,
                     market=m_code,
+                    filter_exchange=None,
                     name=cfg.name,
                     exchange=cfg.exchange,
                     broker_name=cfg.broker_name,
@@ -658,12 +689,47 @@ class MarketScannerService:
                     session_hours=session_hours,
                     large_cap_label=cfg.large_cap_label,
                     mid_cap_label=cfg.mid_cap_label,
+                    small_cap_label=cfg.small_cap_label,
                     small_cap_rule=cfg.small_cap_rule,
                     lot_size=cfg.lot_size,
                     stock_count=len(m_stocks),
+                    small_cap_count=len(m_small),
                     breakout_count=len(m_breakouts),
                 )
             )
+            # Insert live NASDAQ Composite (^IXIC) card right next to S&P 500
+            if m_code == "US":
+                nq_bm = self._benchmark_cache.get("NASDAQ", {})
+                nq_stocks = [s for s in m_stocks if s.exchange == "NASDAQ"]
+                nq_small = [s for s in nq_stocks if s.cap_tier == "SMALL"]
+                nq_breakouts = [
+                    s for s in nq_stocks if s.stage in ("BREAKOUT_CONFIRMED", "SQUEEZE_COIL", "PRE_BREAKOUT")
+                ]
+                benchmarks.append(
+                    MarketBenchmarkStatus(
+                        benchmark_id="NASDAQ",
+                        market="US",
+                        filter_exchange="NASDAQ",
+                        name="US · NASDAQ",
+                        exchange="NASDAQ",
+                        broker_name=cfg.broker_name,
+                        benchmark_symbol=NASDAQ_BENCHMARK_SYMBOL,
+                        benchmark_name=NASDAQ_BENCHMARK_NAME,
+                        benchmark_price=nq_bm.get("price"),
+                        benchmark_change_1d_pct=nq_bm.get("change_1d"),
+                        is_open=is_open,
+                        local_time=local_time,
+                        session_hours=session_hours,
+                        large_cap_label=cfg.large_cap_label,
+                        mid_cap_label=cfg.mid_cap_label,
+                        small_cap_label=cfg.small_cap_label,
+                        small_cap_rule=cfg.small_cap_rule,
+                        lot_size=cfg.lot_size,
+                        stock_count=len(nq_stocks),
+                        small_cap_count=len(nq_small),
+                        breakout_count=len(nq_breakouts),
+                    )
+                )
 
         last_ref = self._last_refreshed or (stocks[0].updated_at if stocks else None)
         return ScreenerResponse(
@@ -671,8 +737,24 @@ class MarketScannerService:
             benchmarks=benchmarks,
             last_refreshed=last_ref,
             data_source="Yahoo Finance (Live OHLCV + Quarterly Financials)",
-            excluded_small_caps=self._excluded_small_caps,
+            excluded_small_caps=[],
         )
+
+    async def get_sectors(self, market: Optional[MarketCode] = None) -> SectorsResponse:
+        cached = load_sector_snapshot()
+        if not cached:
+            await self.refresh_universe()
+            cached = load_sector_snapshot()
+        if not cached:
+            return SectorsResponse(markets=[], sectors=[], last_refreshed=self._last_refreshed)
+        resp = SectorsResponse(**cached)
+        if market:
+            resp = SectorsResponse(
+                markets=[m for m in resp.markets if m.market == market],
+                sectors=[s for s in resp.sectors if s.market == market],
+                last_refreshed=resp.last_refreshed,
+            )
+        return resp
 
 
 scanner_service = MarketScannerService()

@@ -62,7 +62,7 @@ export default function ScreenerTable({
     <section className="table-card" aria-label="Breakout screener results">
       <div className="table-header-bar">
         <div className="table-title">
-          <span>Large &amp; Mid-Cap Breakout Screener</span>
+          <span>Breakout Screener</span>
           <span className="table-sub mono">
             {stocks.length} stocks · {breakoutCount} active breakout/squeeze setups
           </span>
@@ -72,11 +72,11 @@ export default function ScreenerTable({
 
       {loading && stocks.length === 0 ? (
         <div className="empty-state">
-          <p>Scanning Tokyo (TSE), US (NYSE/NASDAQ), and India (NSE) Large &amp; Mid-Caps...</p>
+          <p>Scanning Tokyo (TSE), US (NYSE/NASDAQ), and India (NSE) equities...</p>
         </div>
       ) : sorted.length === 0 ? (
         <div className="empty-state">
-          <p>No stocks match your current filters. Try clearing a setup filter or switching markets.</p>
+          <p>No stocks match your current filters. Try clearing a setup filter or toggling Small Caps.</p>
         </div>
       ) : (
         <div className="table-scroll">
@@ -120,6 +120,13 @@ export default function ScreenerTable({
                       ? 'warn'
                       : 'muted';
                 const tierCls = scoreTierClass(s.score.total);
+                const capCls =
+                  s.cap_tier === 'LARGE'
+                    ? 'tag-large'
+                    : s.cap_tier === 'MID'
+                      ? 'tag-mid'
+                      : 'tag-small';
+                const capShort = s.cap_tier === 'LARGE' ? 'LG' : s.cap_tier === 'MID' ? 'MD' : 'SM';
 
                 return (
                   <tr
@@ -148,9 +155,7 @@ export default function ScreenerTable({
                         <div className="stock-sym-row">
                           <span className="stock-symbol">{s.symbol}</span>
                           <span className="tag tag-market">{s.market}</span>
-                          <span className={`tag ${s.cap_tier === 'LARGE' ? 'tag-large' : 'tag-mid'}`}>
-                            {s.cap_tier === 'LARGE' ? 'LG' : 'MD'}
-                          </span>
+                          <span className={`tag ${capCls}`}>{capShort}</span>
                         </div>
                         <span className="stock-name" title={`${s.name} · ${s.sector} · ${s.fundamentals.market_cap_formatted}`}>
                           {s.name} · {s.fundamentals.market_cap_formatted}

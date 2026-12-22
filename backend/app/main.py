@@ -33,6 +33,7 @@ from .models import (
     BrokerStatusItem,
     CandlePoint,
     ScreenerResponse,
+    SectorsResponse,
     StockDetailResponse,
     WatchlistUpdateRequest,
 )
@@ -70,7 +71,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="Meridian Tri-Market Breakout Monitor API",
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -91,7 +92,8 @@ async def health():
 @app.get("/api/screener", response_model=ScreenerResponse)
 async def get_screener(
     market: Optional[MarketCode] = Query(default=None),
-    cap_tier: Optional[str] = Query(default=None, pattern="^(LARGE|MID)$"),
+    cap_tier: Optional[str] = Query(default=None, pattern="^(LARGE|MID|SMALL)$"),
+    include_small_caps: bool = Query(default=True),
     watchlist_only: bool = Query(default=False),
 ):
     data = scanner_service.get_cached_screener()
@@ -103,6 +105,8 @@ async def get_screener(
         filtered = [s for s in filtered if s.market == market]
     if cap_tier:
         filtered = [s for s in filtered if s.cap_tier == cap_tier]
+    elif not include_small_caps:
+        filtered = [s for s in filtered if s.cap_tier != "SMALL"]
     if watchlist_only:
         filtered = [s for s in filtered if s.in_watchlist]
 
@@ -113,6 +117,11 @@ async def get_screener(
         data_source=data.data_source,
         excluded_small_caps=data.excluded_small_caps,
     )
+
+
+@app.get("/api/sectors", response_model=SectorsResponse)
+async def get_sectors(market: Optional[MarketCode] = Query(default=None)):
+    return await scanner_service.get_sectors(market=market)
 
 
 @app.post("/api/scan/refresh", response_model=ScreenerResponse)
@@ -146,7 +155,9 @@ async def get_stock_detail(symbol: str):
 @app.post("/api/tickers", response_model=StockDetailResponse)
 async def add_ticker(req: AddTickerRequest):
     try:
-        return await scanner_service.add_and_validate_custom_ticker(req.symbol, req.market)
+        return await scanner_service.add_and_validate_custom_ticker(
+            req.symbol, req.market, allow_small_cap=req.allow_small_cap
+        )
     except SmallCapExcludedError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     except TickerNotFoundError as exc:

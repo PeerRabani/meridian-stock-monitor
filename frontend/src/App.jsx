@@ -4,24 +4,28 @@ import TopBar from './components/TopBar';
 import FilterToolbar from './components/FilterToolbar';
 import ScreenerTable from './components/ScreenerTable';
 import StockDetailPanel from './components/StockDetailPanel';
+import SectorOverview from './components/SectorOverview';
 import BrokerHub from './components/BrokerHub';
 
 export default function App() {
-  const [theme, setTheme] = useState(() => localStorage.getItem('meridian_theme') || 'light');
+  // Default to Dark Ink theme; users can switch anytime via the TopBar Dark/Light button
+  const [theme, setTheme] = useState(() => localStorage.getItem('meridian_theme') || 'dark');
   const [activeTab, setActiveTab] = useState('scanner');
   const [market, setMarket] = useState('ALL');
-  const [capTier, setCapTier] = useState('ALL');
+  const [capTier, setCapTier] = useState('LARGE_MID'); // LARGE_MID | ALL | LARGE | MID | SMALL
   const [setupFilter, setSetupFilter] = useState('ALL');
   const [searchQuery, setSearchQuery] = useState('');
 
   const [stocks, setStocks] = useState([]);
   const [benchmarks, setBenchmarks] = useState([]);
+  const [sectorData, setSectorData] = useState(null);
   const [lastRefreshed, setLastRefreshed] = useState(null);
   const [brokerConfig, setBrokerConfig] = useState(null);
 
   const [selectedSymbol, setSelectedSymbol] = useState(null);
   const [selectedDetail, setSelectedDetail] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [sectorsLoading, setSectorsLoading] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [addingTicker, setAddingTicker] = useState(false);
@@ -46,19 +50,38 @@ export default function App() {
     }
   }, []);
 
+  const loadSectors = useCallback(async () => {
+    setSectorsLoading(true);
+    try {
+      const data = await api.getSectors();
+      setSectorData(data);
+    } catch {
+      // ignore; retried on tab open
+    } finally {
+      setSectorsLoading(false);
+    }
+  }, []);
+
   const loadScreener = useCallback(async () => {
     setLoading(true);
     try {
-      const [screenerData, cfg] = await Promise.all([api.getScreener(), api.getBrokerConfig()]);
+      const [screenerData, cfg, sectors] = await Promise.all([
+        api.getScreener({ include_small_caps: true }),
+        api.getBrokerConfig(),
+        api.getSectors().catch(() => null),
+      ]);
       setStocks(screenerData.stocks || []);
       setBenchmarks(screenerData.benchmarks || []);
       setLastRefreshed(screenerData.last_refreshed || null);
       setBrokerConfig(cfg);
-      if (screenerData.stocks?.length > 0) {
+      if (sectors) setSectorData(sectors);
+
+      const defaultVisible = (screenerData.stocks || []).filter((s) => s.cap_tier !== 'SMALL');
+      const firstPick = defaultVisible[0] || screenerData.stocks?.[0];
+      if (firstPick) {
         setSelectedSymbol((prev) => {
-          const nextSym = prev && screenerData.stocks.some((s) => s.symbol === prev)
-            ? prev
-            : screenerData.stocks[0].symbol;
+          const nextSym =
+            prev && screenerData.stocks.some((s) => s.symbol === prev) ? prev : firstPick.symbol;
           loadStockDetail(nextSym);
           return nextSym;
         });
@@ -74,20 +97,28 @@ export default function App() {
     loadScreener();
   }, [loadScreener]);
 
+  useEffect(() => {
+    if (activeTab === 'sectors' && !sectorData && !sectorsLoading) {
+      loadSectors();
+    }
+  }, [activeTab, sectorData, sectorsLoading, loadSectors]);
+
   const handleRefresh = async () => {
     setRefreshing(true);
     setFeedback(null);
+    const apiMarket = market === 'ALL' ? null : market === 'NASDAQ' ? 'US' : market;
     try {
-      const data = await api.refreshScan(market === 'ALL' ? null : market, false);
+      const data = await api.refreshScan(apiMarket, false);
       setStocks(data.stocks || []);
       setBenchmarks(data.benchmarks || []);
       setLastRefreshed(data.last_refreshed || null);
+      await loadSectors();
       if (selectedSymbol) {
         await loadStockDetail(selectedSymbol);
       }
       setFeedback({
         type: 'success',
-        message: `Live scan updated across ${market === 'ALL' ? 'Japan, US, and India' : market} (${data.stocks.length} Large & Mid-Cap equities).`,
+        message: `Live scan & sector flows updated across ${market === 'ALL' ? 'Japan, US (NYSE/NASDAQ), and India' : market} (${data.stocks.length} equities).`,
       });
     } catch (err) {
       setFeedback({ type: 'error', message: `Refresh failed: ${err.message}` });
@@ -96,14 +127,17 @@ export default function App() {
     }
   };
 
-  const handleAddTicker = async (symbol, marketHint) => {
+  const handleAddTicker = async (symbol, marketHint, allowSmallCap) => {
     setAddingTicker(true);
     setFeedback(null);
     try {
-      const added = await api.addTicker(symbol, marketHint);
-      const refreshed = await api.getScreener();
+      const added = await api.addTicker(symbol, marketHint, allowSmallCap);
+      const refreshed = await api.getScreener({ include_small_caps: true });
       setStocks(refreshed.stocks || []);
       setBenchmarks(refreshed.benchmarks || []);
+      if (added.cap_tier === 'SMALL' && capTier === 'LARGE_MID') {
+        setCapTier('ALL');
+      }
       setSelectedSymbol(added.symbol);
       setSelectedDetail(added);
       setFeedback({
@@ -122,7 +156,7 @@ export default function App() {
   const handleDeleteCustom = async (symbol) => {
     try {
       await api.deleteCustomTicker(symbol);
-      const refreshed = await api.getScreener();
+      const refreshed = await api.getScreener({ include_small_caps: true });
       setStocks(refreshed.stocks || []);
       setBenchmarks(refreshed.benchmarks || []);
       if (selectedSymbol === symbol) {
@@ -169,8 +203,16 @@ export default function App() {
     const q = searchQuery.trim().toLowerCase();
     return stocks.filter((s) => {
       if (activeTab === 'watchlist' && !s.in_watchlist) return false;
-      if (market !== 'ALL' && s.market !== market) return false;
-      if (capTier !== 'ALL' && s.cap_tier !== capTier) return false;
+      if (market === 'NASDAQ') {
+        if (s.market !== 'US' || s.exchange !== 'NASDAQ') return false;
+      } else if (market !== 'ALL' && s.market !== market) {
+        return false;
+      }
+
+      if (capTier === 'LARGE_MID' && s.cap_tier === 'SMALL') return false;
+      if (capTier === 'LARGE' && s.cap_tier !== 'LARGE') return false;
+      if (capTier === 'MID' && s.cap_tier !== 'MID') return false;
+      if (capTier === 'SMALL' && s.cap_tier !== 'SMALL') return false;
 
       if (setupFilter === 'BREAKOUT' && s.stage !== 'BREAKOUT_CONFIRMED') return false;
       if (
@@ -210,6 +252,24 @@ export default function App() {
     [loadStockDetail]
   );
 
+  const handleJumpToStockFromSector = useCallback(
+    async (symbol, stockCapTier) => {
+      if (stockCapTier === 'SMALL' && capTier === 'LARGE_MID') {
+        setCapTier('ALL');
+      }
+      setActiveTab('scanner');
+      await loadStockDetail(symbol);
+      requestAnimationFrame(() => {
+        if (window.innerWidth < 1240) {
+          document.getElementById('stock-detail-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        } else {
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+      });
+    },
+    [capTier, loadStockDetail]
+  );
+
   return (
     <div className="app-shell">
       <TopBar
@@ -232,6 +292,15 @@ export default function App() {
             benchmarks={benchmarks}
             brokerConfig={brokerConfig}
             onConfigSaved={setBrokerConfig}
+          />
+        ) : activeTab === 'sectors' ? (
+          <SectorOverview
+            sectorData={sectorData}
+            loading={sectorsLoading}
+            selectedMarket={market}
+            onMarketChange={setMarket}
+            theme={theme}
+            onJumpToStock={handleJumpToStockFromSector}
           />
         ) : (
           <>

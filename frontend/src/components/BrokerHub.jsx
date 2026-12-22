@@ -247,14 +247,14 @@ export default function BrokerHub({ benchmarks, brokerConfig, onConfigSaved }) {
         <section className="hub-card">
           <div className="hub-header">
             <div>
-              <h2 className="hub-title">Large &amp; Mid-Cap Eligibility Policy</h2>
+              <h2 className="hub-title">Market-Cap Tier Policy (Small Caps Optional)</h2>
               <div className="detail-subtitle">
-                Hard server-side market-cap gates exclude small caps across all three exchanges.
+                Default view screens Large + Mid Caps; enable Small Caps anytime in the Scanner toolbar.
               </div>
             </div>
             <span className="cap-guard-badge">
               <ShieldCheck size={13} />
-              Enforced
+              Configurable
             </span>
           </div>
 
@@ -266,29 +266,31 @@ export default function BrokerHub({ benchmarks, brokerConfig, onConfigSaved }) {
                   <th>Broker</th>
                   <th>Large Cap</th>
                   <th>Mid Cap</th>
-                  <th>Excluded</th>
+                  <th>Small Cap</th>
                   <th>Lot</th>
                 </tr>
               </thead>
               <tbody>
-                {benchmarks.map((bm) => (
-                  <tr key={bm.market}>
-                    <td style={{ fontWeight: 700 }}>{bm.market === 'US' ? 'US' : bm.name}</td>
-                    <td>{bm.broker_name.replace(' Kite', '')}</td>
-                    <td className="mono">{bm.large_cap_label}</td>
-                    <td className="mono">{bm.mid_cap_label}</td>
-                    <td className="mono neg">{bm.small_cap_rule.replace('Excludes ', '')}</td>
-                    <td className="mono">{bm.lot_size} sh</td>
-                  </tr>
-                ))}
+                {benchmarks
+                  .filter((bm) => !bm.filter_exchange)
+                  .map((bm) => (
+                    <tr key={bm.market}>
+                      <td style={{ fontWeight: 700 }}>{bm.market === 'US' ? 'US' : bm.name}</td>
+                      <td>{bm.broker_name.replace(' Kite', '')}</td>
+                      <td className="mono">{bm.large_cap_label}</td>
+                      <td className="mono">{bm.mid_cap_label}</td>
+                      <td className="mono warn">{bm.small_cap_label || bm.small_cap_rule}</td>
+                      <td className="mono">{bm.lot_size} sh</td>
+                    </tr>
+                  ))}
               </tbody>
             </table>
           </div>
 
           <p style={{ margin: 0, fontSize: 12.5, color: 'var(--ink-secondary)' }}>
-            When adding a custom ticker, Meridian computes live market capitalization from current
-            exchange price × latest reported shares outstanding. Any stock falling below its local
-            Mid-Cap threshold is automatically rejected to prevent illiquid small-cap whipsaws.
+            When adding a custom ticker, Meridian classifies live market cap (`price × shares
+            outstanding`) automatically. Small Caps are hidden by default and can be enabled via
+            the <strong>Small Caps: ON</strong> toggle or <strong>Small Only</strong> filter.
           </p>
         </section>
       </div>

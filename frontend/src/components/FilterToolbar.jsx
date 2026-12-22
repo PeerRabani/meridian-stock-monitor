@@ -1,18 +1,21 @@
 import { useState } from 'react';
-import { ShieldCheck, Search, Plus, X, Download } from 'lucide-react';
+import { Search, Plus, X, Download, SlidersHorizontal } from 'lucide-react';
 import { api } from '../api';
 
 const MARKET_OPTIONS = [
   { id: 'ALL', label: 'All Markets' },
   { id: 'JP', label: 'Japan · moomoo' },
   { id: 'US', label: 'US · moomoo' },
+  { id: 'NASDAQ', label: 'NASDAQ · moomoo' },
   { id: 'IN', label: 'India · Zerodha' },
 ];
 
 const CAP_OPTIONS = [
-  { id: 'ALL', label: 'Large + Mid Cap' },
-  { id: 'LARGE', label: 'Large Cap Only' },
-  { id: 'MID', label: 'Mid Cap Only' },
+  { id: 'LARGE_MID', label: 'Large + Mid' },
+  { id: 'ALL', label: 'All Caps (+Small)' },
+  { id: 'LARGE', label: 'Large Only' },
+  { id: 'MID', label: 'Mid Only' },
+  { id: 'SMALL', label: 'Small Only' },
 ];
 
 const SETUP_OPTIONS = [
@@ -42,11 +45,13 @@ export default function FilterToolbar({
   const [newSymbol, setNewSymbol] = useState('');
   const [newMarket, setNewMarket] = useState('AUTO');
 
+  const smallCapsIncluded = capTier === 'ALL' || capTier === 'SMALL';
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     const cleaned = newSymbol.trim();
     if (!cleaned) return;
-    const ok = await onAddTicker(cleaned, newMarket === 'AUTO' ? null : newMarket);
+    const ok = await onAddTicker(cleaned, newMarket === 'AUTO' ? null : newMarket, smallCapsIncluded);
     if (ok) setNewSymbol('');
   };
 
@@ -79,13 +84,16 @@ export default function FilterToolbar({
               {c.label}
             </button>
           ))}
-          <span
-            className="cap-guard-badge"
-            title="Hard gate excludes Small Caps (< $2B US, < ¥200B JP, < ₹15,000 Cr IN)"
+          <button
+            id="toggle-small-caps"
+            type="button"
+            className={`cap-toggle-badge ${smallCapsIncluded ? 'enabled' : ''}`}
+            onClick={() => onCapTierChange(smallCapsIncluded ? 'LARGE_MID' : 'ALL')}
+            title="Toggle Small Cap inclusion across Japan (< ¥200B), US (< $2B), and India (< ₹15,000 Cr)"
           >
-            <ShieldCheck size={13} />
-            Small Caps Excluded
-          </span>
+            <SlidersHorizontal size={12} />
+            {smallCapsIncluded ? 'Small Caps: ON' : 'Small Caps: OFF'}
+          </button>
         </div>
       </div>
 
@@ -136,7 +144,7 @@ export default function FilterToolbar({
                 placeholder="Add ticker (e.g. 9984.T, SBIN)"
                 value={newSymbol}
                 onChange={(e) => setNewSymbol(e.target.value)}
-                style={{ width: 180 }}
+                style={{ width: 175 }}
               />
             </div>
             <button
@@ -146,7 +154,7 @@ export default function FilterToolbar({
               disabled={addingTicker || !newSymbol.trim()}
             >
               <Plus size={14} />
-              {addingTicker ? 'Checking Cap...' : 'Add'}
+              {addingTicker ? 'Adding...' : 'Add'}
             </button>
           </form>
 

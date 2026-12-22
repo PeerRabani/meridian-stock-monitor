@@ -1,4 +1,4 @@
-import { RefreshCw, Sun, Moon, Layers, Star, Link2 } from 'lucide-react';
+import { RefreshCw, Sun, Moon, Layers, Star, Link2, BarChart3 } from 'lucide-react';
 import { formatSignedPct, formatTimeAgo } from '../utils/format';
 
 export default function TopBar({
@@ -37,6 +37,15 @@ export default function TopBar({
               Scanner
             </button>
             <button
+              id="nav-sectors"
+              type="button"
+              className={`nav-tab ${activeTab === 'sectors' ? 'active' : ''}`}
+              onClick={() => onTabChange('sectors')}
+            >
+              <BarChart3 size={14} />
+              Sectors &amp; Flow
+            </button>
+            <button
               id="nav-watchlist"
               type="button"
               className={`nav-tab ${activeTab === 'watchlist' ? 'active' : ''}`}
@@ -70,17 +79,18 @@ export default function TopBar({
             disabled={refreshing}
           >
             <RefreshCw size={14} className={refreshing ? 'spin' : ''} />
-            {refreshing ? 'Scanning Markets...' : 'Live Refresh'}
+            {refreshing ? 'Scanning...' : 'Live Refresh'}
           </button>
           <button
             id="btn-toggle-theme"
             type="button"
-            className="btn btn-icon"
+            className="btn btn-sm"
             onClick={onToggleTheme}
-            aria-label="Toggle color theme"
+            aria-label="Toggle dark or light theme"
             title={theme === 'dark' ? 'Switch to Light Desk' : 'Switch to Dark Ink'}
           >
-            {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+            {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
+            <span>{theme === 'dark' ? 'Light' : 'Dark'}</span>
           </button>
         </div>
       </div>
@@ -88,18 +98,19 @@ export default function TopBar({
       <div className="market-strip">
         <div className="market-strip-inner">
           {benchmarks.map((bm) => {
-            const isSelected = activeTab !== 'brokers' && selectedMarket === bm.market;
+            const bmKey = bm.benchmark_id || bm.market;
+            const isSelected = activeTab !== 'brokers' && selectedMarket === bmKey;
             const chg = bm.benchmark_change_1d_pct;
             const chgClass = chg === null || chg === undefined ? 'muted' : chg >= 0 ? 'pos' : 'neg';
             return (
               <button
-                key={bm.market}
-                id={`bm-pill-${bm.market}`}
+                key={bmKey}
+                id={`bm-pill-${bmKey}`}
                 type="button"
                 className={`benchmark-pill ${isSelected ? 'active' : ''}`}
                 onClick={() => {
                   if (activeTab === 'brokers') onTabChange('scanner');
-                  onSelectMarket(selectedMarket === bm.market ? 'ALL' : bm.market);
+                  onSelectMarket(selectedMarket === bmKey ? 'ALL' : bmKey);
                 }}
               >
                 <div className="bm-left">
@@ -109,7 +120,7 @@ export default function TopBar({
                     <span className="tag tag-market">{bm.broker_name}</span>
                   </div>
                   <div className="bm-meta">
-                    {bm.exchange} · {bm.local_time} · {bm.breakout_count} setups · {bm.small_cap_rule.replace('Excludes ', '≥').replace('< ', '')}
+                    {bm.exchange} · {bm.local_time} · {bm.breakout_count} setups
                   </div>
                 </div>
                 <div className="bm-right">

@@ -58,6 +58,12 @@ def init_db() -> None:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS sector_cache (
+                id TEXT PRIMARY KEY,
+                payload TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
 
@@ -181,6 +187,23 @@ def load_scan_detail(symbol: str) -> Optional[tuple[Dict[str, Any], List[Dict[st
     if not row:
         return None
     return json.loads(row["analysis_json"]), json.loads(row["candles_json"])
+
+
+def save_sector_snapshot(payload_dict: Dict[str, Any]) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO sector_cache (id, payload, updated_at) VALUES ('latest', ?, ?)",
+            (json.dumps(payload_dict), now),
+        )
+
+
+def load_sector_snapshot() -> Optional[Dict[str, Any]]:
+    with _connect() as conn:
+        row = conn.execute("SELECT payload FROM sector_cache WHERE id = 'latest'").fetchone()
+    if not row:
+        return None
+    return json.loads(row["payload"])
 
 
 def get_broker_config() -> BrokerConfigPayload:

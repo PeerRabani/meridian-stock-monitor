@@ -26,10 +26,20 @@ export const api = {
   getScreener: (params = {}) => {
     const qs = new URLSearchParams();
     if (params.market && params.market !== 'ALL') qs.set('market', params.market);
-    if (params.cap_tier && params.cap_tier !== 'ALL') qs.set('cap_tier', params.cap_tier);
+    if (params.cap_tier && !['ALL', 'LARGE_MID'].includes(params.cap_tier)) {
+      qs.set('cap_tier', params.cap_tier);
+    }
+    if (params.include_small_caps !== undefined) {
+      qs.set('include_small_caps', String(params.include_small_caps));
+    }
     if (params.watchlist_only) qs.set('watchlist_only', 'true');
     const query = qs.toString() ? `?${qs.toString()}` : '';
     return request(`/screener${query}`);
+  },
+
+  getSectors: (market = null) => {
+    const query = market && market !== 'ALL' ? `?market=${encodeURIComponent(market)}` : '';
+    return request(`/sectors${query}`);
   },
 
   refreshScan: (market = null, forceFundamentals = false) => {
@@ -42,10 +52,14 @@ export const api = {
 
   getStockDetail: (symbol) => request(`/stock/${encodeURIComponent(symbol)}`),
 
-  addTicker: (symbol, market = null) =>
+  addTicker: (symbol, market = null, allowSmallCap = true) =>
     request('/tickers', {
       method: 'POST',
-      body: JSON.stringify({ symbol, market: market && market !== 'ALL' ? market : null }),
+      body: JSON.stringify({
+        symbol,
+        market: market && market !== 'ALL' ? market : null,
+        allow_small_cap: allowSmallCap,
+      }),
     }),
 
   deleteCustomTicker: (symbol) =>

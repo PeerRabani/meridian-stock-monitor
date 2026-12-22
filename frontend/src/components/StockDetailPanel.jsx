@@ -100,7 +100,15 @@ export default function StockDetailPanel({
           <div>
             <h2 className="detail-title">
               <span className="mono">{detail.symbol}</span>
-              <span className={`tag ${detail.cap_tier === 'LARGE' ? 'tag-large' : 'tag-mid'}`}>
+              <span
+                className={`tag ${
+                  detail.cap_tier === 'LARGE'
+                    ? 'tag-large'
+                    : detail.cap_tier === 'MID'
+                      ? 'tag-mid'
+                      : 'tag-small'
+                }`}
+              >
                 {detail.cap_tier} CAP
               </span>
               <span className={`stage-badge stage-${detail.stage}`}>{detail.stage_label}</span>
