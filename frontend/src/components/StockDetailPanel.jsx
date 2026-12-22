@@ -15,10 +15,12 @@ export default function StockDetailPanel({
   detail,
   loading,
   brokerConfig,
+  userCustomizations,
   theme,
   onToggleWatchlist,
   onSaveNotes,
   onDeleteCustom,
+  onQuickTrade,
 }) {
   const [copied, setCopied] = useState(false);
   const [capital, setCapital] = useState(25000);
@@ -29,13 +31,18 @@ export default function StockDetailPanel({
   useEffect(() => {
     if (!detail) return;
     setNotes(detail.notes || '');
-    if (brokerConfig) {
+    if (userCustomizations) {
+      if (detail.market === 'JP') setCapital(userCustomizations.capital_jp || 3000000);
+      else if (detail.market === 'IN') setCapital(userCustomizations.capital_in || 1000000);
+      else setCapital(userCustomizations.capital_us || 25000);
+      setRiskPct(userCustomizations.risk_pct || 1.0);
+    } else if (brokerConfig) {
       if (detail.market === 'JP') setCapital(brokerConfig.default_capital_jp || 3000000);
       else if (detail.market === 'IN') setCapital(brokerConfig.default_capital_in || 1000000);
       else setCapital(brokerConfig.default_capital_us || 25000);
       setRiskPct(brokerConfig.default_risk_pct || 1.0);
     }
-  }, [detail?.symbol, detail?.market, brokerConfig]);
+  }, [detail?.symbol, detail?.market, detail?.notes, brokerConfig, userCustomizations]);
 
   if (loading && !detail) {
     return (
@@ -179,6 +186,50 @@ export default function StockDetailPanel({
             <Star size={13} fill={detail.in_watchlist ? '#d98a00' : 'none'} color={detail.in_watchlist ? '#d98a00' : 'currentColor'} />
             {detail.in_watchlist ? 'Watching' : 'Watch'}
           </button>
+          {onQuickTrade && (
+            <>
+              <button
+                id="btn-quick-buy"
+                type="button"
+                className="btn btn-sm btn-bull-outline"
+                onClick={() =>
+                  onQuickTrade({
+                    side: 'BUY',
+                    symbol: detail.symbol,
+                    name: detail.name,
+                    market: detail.market,
+                    broker: broker.broker_name,
+                    price: detail.price,
+                    quantity: shares > 0 ? shares : detail.market === 'JP' ? 100 : 10,
+                    stop_loss: tp.stop_loss,
+                    target_price: tp.target_1,
+                    setup_tag: detail.stage_label || 'Breakout Confirmed',
+                  })
+                }
+              >
+                + Log Buy
+              </button>
+              <button
+                id="btn-quick-sell"
+                type="button"
+                className="btn btn-sm btn-bear-outline"
+                onClick={() =>
+                  onQuickTrade({
+                    side: 'SELL',
+                    symbol: detail.symbol,
+                    name: detail.name,
+                    market: detail.market,
+                    broker: broker.broker_name,
+                    price: detail.price,
+                    quantity: detail.market === 'JP' ? 100 : 10,
+                    setup_tag: detail.stage_label || 'Swing Momentum',
+                  })
+                }
+              >
+                - Log Sell
+              </button>
+            </>
+          )}
           {detail.is_custom && (
             <button
               id="btn-delete-custom"

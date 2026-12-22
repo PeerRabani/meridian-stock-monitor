@@ -6,6 +6,9 @@ import ScreenerTable from './components/ScreenerTable';
 import StockDetailPanel from './components/StockDetailPanel';
 import SectorOverview from './components/SectorOverview';
 import BrokerHub from './components/BrokerHub';
+import AuthModal from './components/AuthModal';
+import TradeJournal from './components/TradeJournal';
+import DevAnalyticsPanel from './components/DevAnalyticsPanel';
 
 export default function App() {
   // Default to Dark Ink theme; users can switch anytime via the TopBar Dark/Light button
@@ -15,6 +18,15 @@ export default function App() {
   const [capTier, setCapTier] = useState('LARGE_MID'); // LARGE_MID | ALL | LARGE | MID | SMALL
   const [setupFilter, setSetupFilter] = useState('ALL');
   const [searchQuery, setSearchQuery] = useState('');
+
+  // User account, encrypted Google Drive vault & individual trades
+  const [user, setUser] = useState(null);
+  const [vaultInfo, setVaultInfo] = useState({ storage_mode: 'local_ephemeral_encrypted', drive_connected: false });
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState('login');
+  const [tradeData, setTradeData] = useState(null);
+  const [tradesLoading, setTradesLoading] = useState(false);
+  const [tradePrefill, setTradePrefill] = useState(null);
 
   const [stocks, setStocks] = useState([]);
   const [benchmarks, setBenchmarks] = useState([]);
@@ -36,6 +48,47 @@ export default function App() {
     document.documentElement.setAttribute('data-theme', theme);
     localStorage.setItem('meridian_theme', theme);
   }, [theme]);
+
+  const applyUserCustomizations = useCallback((profile) => {
+    const c = profile?.customizations;
+    if (!c) return;
+    if (c.theme === 'dark' || c.theme === 'light') setTheme(c.theme);
+    if (c.default_market) setMarket(c.default_market);
+    if (c.default_cap_tier) setCapTier(c.default_cap_tier);
+    if (c.default_setup_filter) setSetupFilter(c.default_setup_filter);
+  }, []);
+
+  const loadTrades = useCallback(async () => {
+    setTradesLoading(true);
+    try {
+      const data = await api.getTrades();
+      setTradeData(data);
+    } catch {
+      setTradeData(null);
+    } finally {
+      setTradesLoading(false);
+    }
+  }, []);
+
+  const loadSession = useCallback(async () => {
+    try {
+      const session = await api.getMe();
+      setVaultInfo({
+        storage_mode: session.storage_mode,
+        drive_connected: Boolean(session.drive_connected),
+      });
+      if (session.authenticated && session.user) {
+        setUser(session.user);
+        applyUserCustomizations(session.user);
+        loadTrades();
+      } else {
+        setUser(null);
+        setTradeData(null);
+      }
+    } catch {
+      // keep guest mode cleanly
+    }
+  }, [applyUserCustomizations, loadTrades]);
 
   const loadStockDetail = useCallback(async (symbol) => {
     if (!symbol) return;
@@ -101,14 +154,67 @@ export default function App() {
   }, [loadStockDetail]);
 
   useEffect(() => {
+    loadSession();
     loadScreener();
-  }, [loadScreener]);
+  }, [loadSession, loadScreener]);
 
   useEffect(() => {
     if (activeTab === 'sectors' && !sectorData && !sectorsLoading) {
       loadSectors();
     }
-  }, [activeTab, sectorData, sectorsLoading, loadSectors]);
+    if (activeTab === 'trades' && user && !tradeData && !tradesLoading) {
+      loadTrades();
+    }
+  }, [activeTab, sectorData, sectorsLoading, loadSectors, user, tradeData, tradesLoading, loadTrades]);
+
+  const handleOpenAuth = (mode = 'login') => {
+    setAuthModalMode(mode === 'account' ? 'login' : mode);
+    setAuthModalOpen(true);
+  };
+
+  const handleAuthSuccess = (profile) => {
+    setUser(profile);
+    setVaultInfo({
+      storage_mode: profile.storage_mode,
+      drive_connected: Boolean(profile.drive_connected),
+    });
+    applyUserCustomizations(profile);
+    loadTrades();
+    setFeedback({
+      type: 'success',
+      message: `Signed in as ${profile.username}. Encrypted vault ${profile.drive_connected ? '(Google Drive)' : '(Local)'} synced.`,
+    });
+    if (tradePrefill) {
+      setActiveTab('trades');
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await api.logout();
+    } catch {
+      // ignore
+    }
+    setUser(null);
+    setTradeData(null);
+    if (activeTab === 'dev') setActiveTab('scanner');
+    setFeedback({ type: 'success', message: 'Signed out cleanly. Guest browsing mode active.' });
+  };
+
+  const handleSaveCustomizations = async (patch) => {
+    const updated = await api.saveCustomizations(patch);
+    setUser(updated);
+    applyUserCustomizations(updated);
+    return updated;
+  };
+
+  const handleToggleTheme = () => {
+    const nextTheme = theme === 'dark' ? 'light' : 'dark';
+    setTheme(nextTheme);
+    if (user) {
+      api.saveCustomizations({ theme: nextTheme }).then(setUser).catch(() => {});
+    }
+  };
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -120,6 +226,7 @@ export default function App() {
       setBenchmarks(data.benchmarks || []);
       setLastRefreshed(data.last_refreshed || null);
       await loadSectors();
+      if (user) await loadTrades();
       if (selectedSymbol) {
         await loadStockDetail(selectedSymbol);
       }
@@ -220,37 +327,87 @@ export default function App() {
     }
   };
 
+  // Overlay per-user watchlist & notes when signed in
+  const userWatchlistSet = useMemo(
+    () => (user ? new Set(user.customizations?.watchlist || []) : null),
+    [user]
+  );
+
+  const effectiveStocks = useMemo(() => {
+    if (!userWatchlistSet) return stocks;
+    return stocks.map((s) => ({
+      ...s,
+      in_watchlist: userWatchlistSet.has(s.symbol),
+    }));
+  }, [stocks, userWatchlistSet]);
+
+  const effectiveDetail = useMemo(() => {
+    if (!selectedDetail) return null;
+    if (!user) return selectedDetail;
+    const userNote = user.customizations?.stock_notes?.[selectedDetail.symbol] ?? '';
+    return {
+      ...selectedDetail,
+      in_watchlist: userWatchlistSet?.has(selectedDetail.symbol) ?? false,
+      notes: userNote,
+    };
+  }, [selectedDetail, user, userWatchlistSet]);
+
   const handleToggleWatchlist = async (stock) => {
     const nextVal = !stock.in_watchlist;
     try {
-      await api.updateWatchlist({ symbol: stock.symbol, in_watchlist: nextVal });
-      setStocks((prev) =>
-        prev.map((s) => (s.symbol === stock.symbol ? { ...s, in_watchlist: nextVal } : s))
-      );
-      setSelectedDetail((prev) =>
-        prev && prev.symbol === stock.symbol ? { ...prev, in_watchlist: nextVal } : prev
-      );
+      if (user) {
+        const updated = await api.saveUserWatchlist({ symbol: stock.symbol, in_watchlist: nextVal });
+        setUser(updated);
+      } else {
+        await api.updateWatchlist({ symbol: stock.symbol, in_watchlist: nextVal });
+        setStocks((prev) =>
+          prev.map((s) => (s.symbol === stock.symbol ? { ...s, in_watchlist: nextVal } : s))
+        );
+        setSelectedDetail((prev) =>
+          prev && prev.symbol === stock.symbol ? { ...prev, in_watchlist: nextVal } : prev
+        );
+      }
     } catch (err) {
       setFeedback({ type: 'error', message: err.message });
     }
   };
 
   const handleSaveNotes = async (symbol, notes) => {
-    await api.updateWatchlist({ symbol, in_watchlist: true, notes });
-    setStocks((prev) =>
-      prev.map((s) => (s.symbol === symbol ? { ...s, in_watchlist: true } : s))
-    );
-    setSelectedDetail((prev) =>
-      prev && prev.symbol === symbol ? { ...prev, in_watchlist: true, notes } : prev
-    );
-    setFeedback({ type: 'success', message: `Saved trade notes for ${symbol} and pinned to Watchlist.` });
+    if (user) {
+      const updated = await api.saveUserWatchlist({ symbol, in_watchlist: true, notes });
+      setUser(updated);
+      setFeedback({ type: 'success', message: `Encrypted & saved trade notes for ${symbol} to your personal vault.` });
+    } else {
+      await api.updateWatchlist({ symbol, in_watchlist: true, notes });
+      setStocks((prev) =>
+        prev.map((s) => (s.symbol === symbol ? { ...s, in_watchlist: true } : s))
+      );
+      setSelectedDetail((prev) =>
+        prev && prev.symbol === symbol ? { ...prev, in_watchlist: true, notes } : prev
+      );
+      setFeedback({ type: 'success', message: `Saved trade notes for ${symbol} and pinned to Watchlist.` });
+    }
   };
 
-  const watchlistCount = useMemo(() => stocks.filter((s) => s.in_watchlist).length, [stocks]);
+  const handleQuickTrade = (prefillData) => {
+    setTradePrefill(prefillData);
+    if (!user) {
+      setAuthModalMode('login');
+      setAuthModalOpen(true);
+      return;
+    }
+    setActiveTab('trades');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const watchlistCount = useMemo(
+    () => effectiveStocks.filter((s) => s.in_watchlist).length,
+    [effectiveStocks]
+  );
 
   const filteredStocks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return stocks.filter((s) => {
+    return effectiveStocks.filter((s) => {
       if (activeTab === 'watchlist' && !s.in_watchlist) return false;
       if (market === 'NASDAQ') {
         if (s.market !== 'US' || s.exchange !== 'NASDAQ') return false;
@@ -287,7 +444,7 @@ export default function App() {
       }
       return true;
     });
-  }, [stocks, activeTab, market, capTier, setupFilter, searchQuery]);
+  }, [effectiveStocks, activeTab, market, capTier, setupFilter, searchQuery]);
 
   const handleSelectStock = useCallback(
     async (symbol) => {
@@ -325,6 +482,7 @@ export default function App() {
         activeTab={activeTab}
         onTabChange={setActiveTab}
         watchlistCount={watchlistCount}
+        openTradesCount={tradeData?.open_positions ?? 0}
         benchmarks={benchmarks}
         selectedMarket={market}
         onSelectMarket={setMarket}
@@ -332,11 +490,26 @@ export default function App() {
         refreshing={refreshing}
         onRefresh={handleRefresh}
         theme={theme}
-        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        onToggleTheme={handleToggleTheme}
+        user={user}
+        onOpenAuth={handleOpenAuth}
       />
 
       <main className="main-content">
-        {activeTab === 'brokers' ? (
+        {activeTab === 'dev' && user?.is_admin ? (
+          <DevAnalyticsPanel />
+        ) : activeTab === 'trades' ? (
+          <TradeJournal
+            user={user}
+            tradeData={tradeData}
+            loading={tradesLoading}
+            prefill={tradePrefill}
+            onClearPrefill={() => setTradePrefill(null)}
+            onRefreshTrades={loadTrades}
+            onOpenAuth={handleOpenAuth}
+            onJumpToStock={(sym) => handleJumpToStockFromSector(sym, 'ALL')}
+          />
+        ) : activeTab === 'brokers' ? (
           <BrokerHub
             benchmarks={benchmarks}
             brokerConfig={brokerConfig}
@@ -384,18 +557,31 @@ export default function App() {
               />
 
               <StockDetailPanel
-                detail={selectedDetail}
+                detail={effectiveDetail}
                 loading={detailLoading}
                 brokerConfig={brokerConfig}
+                userCustomizations={user?.customizations || null}
                 theme={theme}
                 onToggleWatchlist={handleToggleWatchlist}
                 onSaveNotes={handleSaveNotes}
                 onDeleteCustom={handleDeleteCustom}
+                onQuickTrade={handleQuickTrade}
               />
             </div>
           </>
         )}
       </main>
+
+      <AuthModal
+        open={authModalOpen}
+        initialMode={authModalMode}
+        user={user}
+        vaultInfo={vaultInfo}
+        onClose={() => setAuthModalOpen(false)}
+        onAuthSuccess={handleAuthSuccess}
+        onLogout={handleLogout}
+        onSaveCustomizations={handleSaveCustomizations}
+      />
     </div>
   );
 }

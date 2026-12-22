@@ -353,3 +353,181 @@ class BrokerStatusItem(BaseModel):
     details: str
     setup_steps: List[str]
     sdk_package: str
+
+
+# --- User Accounts, Encrypted Customizations, Equity Buy/Sell Trades & Dev Analytics ---
+
+TradeSide = Literal["BUY", "SELL"]
+TradeStatus = Literal["OPEN", "PARTIAL", "CLOSED"]
+
+
+class RegisterRequest(BaseModel):
+    username: str = Field(..., min_length=3, max_length=24)
+    email: str = Field(..., min_length=5, max_length=120)
+    password: str = Field(..., min_length=8, max_length=128)
+
+
+class LoginRequest(BaseModel):
+    identifier: str = Field(..., min_length=2, max_length=120)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class UserCustomizations(BaseModel):
+    theme: Literal["dark", "light"] = "dark"
+    default_market: str = "ALL"
+    default_cap_tier: str = "LARGE_MID"
+    default_setup_filter: str = "ALL"
+    risk_pct: float = 1.0
+    capital_jp: float = 3000000.0
+    capital_us: float = 25000.0
+    capital_in: float = 1000000.0
+    watchlist: List[str] = Field(default_factory=list)
+    custom_tickers: List[str] = Field(default_factory=list)
+    stock_notes: Dict[str, str] = Field(default_factory=dict)
+
+
+class UpdateCustomizationsRequest(BaseModel):
+    theme: Optional[Literal["dark", "light"]] = None
+    default_market: Optional[str] = None
+    default_cap_tier: Optional[str] = None
+    default_setup_filter: Optional[str] = None
+    risk_pct: Optional[float] = Field(default=None, ge=0.1, le=20.0)
+    capital_jp: Optional[float] = Field(default=None, gt=0)
+    capital_us: Optional[float] = Field(default=None, gt=0)
+    capital_in: Optional[float] = Field(default=None, gt=0)
+    watchlist: Optional[List[str]] = None
+    custom_tickers: Optional[List[str]] = None
+    stock_notes: Optional[Dict[str, str]] = None
+
+
+class UserProfileResponse(BaseModel):
+    user_id: str
+    username: str
+    email: str
+    created_at: str
+    is_admin: bool = False
+    storage_mode: str
+    drive_connected: bool
+    customizations: UserCustomizations
+
+
+class VaultStatusResponse(BaseModel):
+    storage_mode: str
+    drive_connected: bool
+    master_key_set: bool
+    bridge_url_set: bool
+    bridge_token_set: bool
+    folder_name: Optional[str] = None
+    message: str
+
+
+class CreateTradeRequest(BaseModel):
+    side: TradeSide
+    symbol: str = Field(..., min_length=1, max_length=24)
+    name: Optional[str] = ""
+    market: MarketCode
+    broker: Optional[str] = None
+    quantity: int = Field(..., gt=0)
+    price: float = Field(..., gt=0)
+    stop_loss: Optional[float] = Field(default=None, gt=0)
+    target_price: Optional[float] = Field(default=None, gt=0)
+    fees: float = Field(default=0.0, ge=0.0)
+    executed_at: Optional[str] = None
+    linked_buy_id: Optional[str] = None
+    setup_tag: Optional[str] = ""
+    notes: Optional[str] = ""
+    realized_pnl: Optional[float] = None
+
+
+class UpdateTradeRequest(BaseModel):
+    quantity: Optional[int] = Field(default=None, gt=0)
+    price: Optional[float] = Field(default=None, gt=0)
+    stop_loss: Optional[float] = Field(default=None, gt=0)
+    target_price: Optional[float] = Field(default=None, gt=0)
+    fees: Optional[float] = Field(default=None, ge=0.0)
+    executed_at: Optional[str] = None
+    status: Optional[TradeStatus] = None
+    setup_tag: Optional[str] = None
+    notes: Optional[str] = None
+    realized_pnl: Optional[float] = None
+    broker: Optional[str] = None
+
+
+class TradeRecordView(BaseModel):
+    trade_id: str
+    side: TradeSide
+    symbol: str
+    name: str = ""
+    market: MarketCode
+    broker: str
+    currency: str
+    currency_symbol: str
+    quantity: int
+    remaining_quantity: int = 0
+    price: float
+    current_price: Optional[float] = None
+    stop_loss: Optional[float] = None
+    target_price: Optional[float] = None
+    fees: float = 0.0
+    executed_at: str
+    linked_buy_id: Optional[str] = None
+    status: TradeStatus
+    setup_tag: str = ""
+    notes: str = ""
+    realized_pnl: Optional[float] = None
+    unrealized_pnl: Optional[float] = None
+    unrealized_pnl_pct: Optional[float] = None
+
+
+class CurrencyPnLSummary(BaseModel):
+    currency: str
+    currency_symbol: str
+    open_cost_basis: float
+    open_market_value: float
+    unrealized_pnl: float
+    realized_pnl: float
+    total_pnl: float
+    open_positions: int
+    closed_trades: int
+    win_rate_pct: Optional[float] = None
+
+
+class TradeListResponse(BaseModel):
+    trades: List[TradeRecordView]
+    summaries: List[CurrencyPnLSummary]
+    total_trades: int
+    open_positions: int
+    closed_trades: int
+    overall_win_rate_pct: Optional[float] = None
+
+
+class AdminUserTradeAnalytics(BaseModel):
+    user_id: str
+    username: str
+    email: str
+    created_at: str
+    is_admin: bool = False
+    total_trades: int
+    buy_count: int
+    sell_count: int
+    open_positions: int
+    closed_trades: int
+    win_rate_pct: Optional[float] = None
+    top_symbols: List[str] = Field(default_factory=list)
+    summaries: List[CurrencyPnLSummary] = Field(default_factory=list)
+    trades: List[TradeRecordView] = Field(default_factory=list)
+
+
+class AdminAnalyticsResponse(BaseModel):
+    total_users: int
+    active_traders: int
+    total_trades: int
+    open_positions: int
+    closed_trades: int
+    overall_win_rate_pct: Optional[float] = None
+    storage_mode: str
+    drive_connected: bool
+    currency_totals: List[CurrencyPnLSummary]
+    users: List[AdminUserTradeAnalytics]
+    generated_at: str
+

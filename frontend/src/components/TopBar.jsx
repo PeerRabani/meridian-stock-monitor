@@ -1,10 +1,22 @@
-import { RefreshCw, Sun, Moon, Layers, Star, Link2, BarChart3 } from 'lucide-react';
+import {
+  RefreshCw,
+  Sun,
+  Moon,
+  Layers,
+  Star,
+  Link2,
+  BarChart3,
+  Briefcase,
+  Shield,
+  User,
+} from 'lucide-react';
 import { formatSignedPct, formatTimeAgo } from '../utils/format';
 
 export default function TopBar({
   activeTab,
   onTabChange,
   watchlistCount,
+  openTradesCount = 0,
   benchmarks,
   selectedMarket,
   onSelectMarket,
@@ -13,6 +25,8 @@ export default function TopBar({
   onRefresh,
   theme,
   onToggleTheme,
+  user,
+  onOpenAuth,
 }) {
   return (
     <header className="topbar">
@@ -49,6 +63,16 @@ export default function TopBar({
               Sectors &amp; Flow
             </button>
             <button
+              id="nav-trades"
+              type="button"
+              className={`nav-tab ${activeTab === 'trades' ? 'active' : ''}`}
+              onClick={() => onTabChange('trades')}
+            >
+              <Briefcase size={14} />
+              My Trades
+              {user && <span className="nav-count">{openTradesCount}</span>}
+            </button>
+            <button
               id="nav-watchlist"
               type="button"
               className={`nav-tab ${activeTab === 'watchlist' ? 'active' : ''}`}
@@ -67,6 +91,17 @@ export default function TopBar({
               <Link2 size={14} />
               Broker Hub
             </button>
+            {user?.is_admin && (
+              <button
+                id="nav-dev-analytics"
+                type="button"
+                className={`nav-tab nav-tab-dev ${activeTab === 'dev' ? 'active' : ''}`}
+                onClick={() => onTabChange('dev')}
+              >
+                <Shield size={14} />
+                Dev Analytics
+              </button>
+            )}
           </nav>
         </div>
 
@@ -94,6 +129,16 @@ export default function TopBar({
           >
             {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
             <span>{theme === 'dark' ? 'Light' : 'Dark'}</span>
+          </button>
+          <button
+            id="btn-user-account"
+            type="button"
+            className={`btn btn-sm ${user ? 'btn-user-signed' : ''}`}
+            onClick={() => onOpenAuth(user ? 'account' : 'login')}
+            title={user ? `Signed in as ${user.username} (${user.email})` : 'Sign in or create encrypted account'}
+          >
+            <User size={14} />
+            <span>{user ? user.username : 'Sign In'}</span>
           </button>
         </div>
       </div>

@@ -6,6 +6,7 @@ async function request(path, options = {}) {
     headers['Content-Type'] = 'application/json';
   }
   const res = await fetch(`${API_BASE}${path}`, {
+    credentials: 'same-origin',
     ...options,
     headers,
   });
@@ -23,6 +24,53 @@ async function request(path, options = {}) {
 }
 
 export const api = {
+  // --- Auth & Encrypted Google Drive Vault ---
+  getMe: () => request('/auth/me'),
+  getVaultStatus: () => request('/auth/vault-status'),
+  register: ({ username, email, password }) =>
+    request('/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ username, email, password }),
+    }),
+  login: ({ identifier, password }) =>
+    request('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ identifier, password }),
+    }),
+  logout: () => request('/auth/logout', { method: 'POST' }),
+
+  saveCustomizations: (payload) =>
+    request('/user/customizations', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  saveUserWatchlist: (payload) =>
+    request('/user/watchlist', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // --- Individual Equity Buy & Sell Trades ---
+  getTrades: () => request('/trades'),
+  createTrade: (payload) =>
+    request('/trades', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateTrade: (tradeId, payload) =>
+    request(`/trades/${encodeURIComponent(tradeId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteTrade: (tradeId) =>
+    request(`/trades/${encodeURIComponent(tradeId)}`, { method: 'DELETE' }),
+  getTradesCsvUrl: () => `${API_BASE}/trades/export.csv`,
+
+  // --- Master Developer Analytics (Admin Only) ---
+  getAdminAnalytics: () => request('/admin/analytics'),
+  getAdminAnalyticsCsvUrl: () => `${API_BASE}/admin/analytics/export.csv`,
+
+  // --- Screener, Directory & Sectors ---
   getScreener: (params = {}) => {
     const qs = new URLSearchParams();
     if (params.market && params.market !== 'ALL' && params.market !== 'NASDAQ') {

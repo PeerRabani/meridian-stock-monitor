@@ -72,9 +72,11 @@ async def lifespan(_app: FastAPI):
         warmup_task.cancel()
 
 
+from .user_routes import router as user_router
+
 app = FastAPI(
     title="Meridian Tri-Market Breakout Monitor API",
-    version="1.2.0",
+    version="1.3.0",
     lifespan=lifespan,
 )
 
@@ -85,6 +87,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.include_router(user_router)
 
 
 @app.get("/api/health")

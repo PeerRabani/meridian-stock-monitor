@@ -8,3 +8,16 @@ services:
     envVars:
       - key: MERIDIAN_DB_PATH
         value: /tmp/meridian.db
+      - key: MERIDIAN_MASTER_KEY
+        sync: false
+      - key: MERIDIAN_JWT_SECRET
+        sync: false
+      - key: GDRIVE_BRIDGE_URL
+        sync: false
+      - key: GDRIVE_BRIDGE_TOKEN
+        sync: false
+      - key: MERIDIAN_ADMIN_EMAILS
+        sync: false
+      - key: MERIDIAN_ADMIN_USERNAMES
+        sync: false
+
