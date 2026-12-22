@@ -21,7 +21,10 @@ export default function TopBar({
           <div className="brand">
             <div className="brand-mark" aria-hidden="true">M</div>
             <div>
-              <h1 className="brand-title">Meridian</h1>
+              <div className="brand-title-row">
+                <h1 className="brand-title">Meridian</h1>
+                <span className="brand-signature">by Peer Rabani</span>
+              </div>
               <div className="brand-sub">JP · US · IN Breakout Desk</div>
             </div>
           </div>
