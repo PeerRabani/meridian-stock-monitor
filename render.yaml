@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: meridian-stock-monitor
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: MERIDIAN_DB_PATH
+        value: /tmp/meridian.db

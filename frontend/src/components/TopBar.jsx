@@ -1,0 +1,130 @@
+import { RefreshCw, Sun, Moon, Layers, Star, Link2 } from 'lucide-react';
+import { formatSignedPct, formatTimeAgo } from '../utils/format';
+
+export default function TopBar({
+  activeTab,
+  onTabChange,
+  watchlistCount,
+  benchmarks,
+  selectedMarket,
+  onSelectMarket,
+  lastRefreshed,
+  refreshing,
+  onRefresh,
+  theme,
+  onToggleTheme,
+}) {
+  return (
+    <header className="topbar">
+      <div className="topbar-main">
+        <div className="brand-group">
+          <div className="brand">
+            <div className="brand-mark" aria-hidden="true">M</div>
+            <div>
+              <h1 className="brand-title">Meridian</h1>
+              <div className="brand-sub">JP · US · IN Breakout Desk</div>
+            </div>
+          </div>
+
+          <nav className="nav-tabs" aria-label="Primary navigation">
+            <button
+              id="nav-scanner"
+              type="button"
+              className={`nav-tab ${activeTab === 'scanner' ? 'active' : ''}`}
+              onClick={() => onTabChange('scanner')}
+            >
+              <Layers size={14} />
+              Scanner
+            </button>
+            <button
+              id="nav-watchlist"
+              type="button"
+              className={`nav-tab ${activeTab === 'watchlist' ? 'active' : ''}`}
+              onClick={() => onTabChange('watchlist')}
+            >
+              <Star size={14} />
+              Watchlist
+              <span className="nav-count">{watchlistCount}</span>
+            </button>
+            <button
+              id="nav-brokers"
+              type="button"
+              className={`nav-tab ${activeTab === 'brokers' ? 'active' : ''}`}
+              onClick={() => onTabChange('brokers')}
+            >
+              <Link2 size={14} />
+              Broker Hub
+            </button>
+          </nav>
+        </div>
+
+        <div className="topbar-actions">
+          <span className="last-sync mono" title={lastRefreshed || ''}>
+            Synced {formatTimeAgo(lastRefreshed)}
+          </span>
+          <button
+            id="btn-refresh-scan"
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={onRefresh}
+            disabled={refreshing}
+          >
+            <RefreshCw size={14} className={refreshing ? 'spin' : ''} />
+            {refreshing ? 'Scanning Markets...' : 'Live Refresh'}
+          </button>
+          <button
+            id="btn-toggle-theme"
+            type="button"
+            className="btn btn-icon"
+            onClick={onToggleTheme}
+            aria-label="Toggle color theme"
+            title={theme === 'dark' ? 'Switch to Light Desk' : 'Switch to Dark Ink'}
+          >
+            {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+          </button>
+        </div>
+      </div>
+
+      <div className="market-strip">
+        <div className="market-strip-inner">
+          {benchmarks.map((bm) => {
+            const isSelected = activeTab !== 'brokers' && selectedMarket === bm.market;
+            const chg = bm.benchmark_change_1d_pct;
+            const chgClass = chg === null || chg === undefined ? 'muted' : chg >= 0 ? 'pos' : 'neg';
+            return (
+              <button
+                key={bm.market}
+                id={`bm-pill-${bm.market}`}
+                type="button"
+                className={`benchmark-pill ${isSelected ? 'active' : ''}`}
+                onClick={() => {
+                  if (activeTab === 'brokers') onTabChange('scanner');
+                  onSelectMarket(selectedMarket === bm.market ? 'ALL' : bm.market);
+                }}
+              >
+                <div className="bm-left">
+                  <div className="bm-title-row">
+                    <span className={`session-dot ${bm.is_open ? 'open' : 'closed'}`} />
+                    <span>{bm.benchmark_name}</span>
+                    <span className="tag tag-market">{bm.broker_name}</span>
+                  </div>
+                  <div className="bm-meta">
+                    {bm.exchange} · {bm.local_time} · {bm.breakout_count} setups · {bm.small_cap_rule.replace('Excludes ', '≥').replace('< ', '')}
+                  </div>
+                </div>
+                <div className="bm-right">
+                  <div className="bm-price mono">
+                    {bm.benchmark_price ? bm.benchmark_price.toLocaleString(undefined, { maximumFractionDigits: 1 }) : '—'}
+                  </div>
+                  <div className={`bm-chg mono ${chgClass}`}>
+                    {chg !== null && chg !== undefined ? formatSignedPct(chg, 2) : '—'}
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </header>
+  );
+}
